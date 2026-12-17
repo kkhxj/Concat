@@ -1356,5 +1356,17 @@
   "voices.styles": "风格",
   "voices.stylesHint": "风格就是加了效果的嗓音。选一个用它来写：效果会加在语音片段上，之后可以修改。",
   "voices.voices": "嗓音",
-  "voices.yours": "你的嗓音"
+  "voices.yours": "你的嗓音",
+  "update.badHash": "下载文件校验不一致，已丢弃，未安装。",
+  "update.downloading": "下载中",
+  "update.install": "安装",
+  "update.later": "以后再说",
+  "update.message": "新版本 {0}，当前 {1}。",
+  "update.missing": "下载好的安装包不见了，请重试。",
+  "update.needPermission": "请先允许本应用安装未知应用，再点一次升级。",
+  "update.noInstaller": "这台手机上没有能打开安装包的应用。",
+  "update.noLink": "服务器没给下载地址。",
+  "update.size": "下载大小 {0}",
+  "update.start": "升级",
+  "update.title": "发现新版本"
 }

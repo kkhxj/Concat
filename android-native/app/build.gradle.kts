@@ -21,6 +21,11 @@ val concatVersion: String = Regex("""(?m)^version\s*=\s*"([^"]+)"""")
 val concatVersionCode: Int = concatVersion.substringBefore('-').split('.').map { it.toInt() }
     .let { (major, minor, patch) -> (1 shl 24) + (major shl 16) + (minor shl 8) + patch }
 
+// ZX 自建：**每一次出包都要比上一次大**，否则升级链看不到新版本（版本比较只认 version_code）。
+// 号码放在仓库里的 zx-build-number.txt，⛔让 CI 传 flag（mobile.yml 不动）；也⛔改 src/Cargo.toml
+// 那个版本——它是整个 Rust workspace 与 UniFFI 绑定共用的。
+val zxBuild: Int = rootProject.file("zx-build-number.txt").readText().trim().toInt()
+
 // The ABIs to package: the phones' arm64 unless told otherwise
 // (-Pabis=arm64-v8a,x86_64 for an emulator on an x86_64 runner).
 val abis: List<String> = (findProperty("abis") as String? ?: "arm64-v8a").split(',').map { it.trim() }
@@ -36,8 +41,8 @@ android {
         applicationId = "app.concat.editor.zx"
         minSdk = 26
         targetSdk = 35
-        versionCode = concatVersionCode
-        versionName = "$concatVersion-zx"
+        versionCode = concatVersionCode + zxBuild
+        versionName = "$concatVersion-zx.$zxBuild"
         ndk { abiFilters += abis }
         buildConfigField("boolean", "ENGINE_BINDINGS", hasEngineBindings.toString())
         // CI's emulator build only (-Psmoke=true): exports a pushed clip on

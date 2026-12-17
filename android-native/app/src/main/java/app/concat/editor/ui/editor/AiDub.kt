@@ -44,6 +44,8 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -101,6 +103,10 @@ class AiDubViewModel(application: Application) : AndroidViewModel(application) {
     private fun baseUrl(): String =
         (prefs.getString(KEY_BASE, DEFAULT_BASE) ?: DEFAULT_BASE).trimEnd('/') + "/api"
 
+    /** Everything on the wire is blocking HTTP, and `viewModelScope` runs on the main thread:
+     * wrap it or Android throws NetworkOnMainThreadException the first time the sheet is used. */
+    private suspend fun <T> io(work: () -> T): T = withContext(Dispatchers.IO) { work() }
+
     private fun handle(error: Exception): String {
         val said = error.message ?: ""
         return said.ifBlank { error.javaClass.simpleName }
@@ -131,7 +137,7 @@ class AiDubViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(busy = true, error = null) }
         viewModelScope.launch {
             try {
-                val body = post("/auth/login", JSONObject().put("username", now.username).put("password", now.password))
+                val body = io { post("/auth/login", JSONObject().put("username", now.username).put("password", now.password)) }
                 val jwt = body.optString("token")
                 if (jwt.isBlank()) throw IllegalStateException(getApplication<Application>().getString(R.string.aiDub_badLogin))
                 prefs.edit().putString(KEY_TOKEN, jwt).apply()
@@ -155,7 +161,7 @@ class AiDubViewModel(application: Application) : AndroidViewModel(application) {
     fun loadVoices() {
         viewModelScope.launch {
             try {
-                val got = get("/voices")
+                val got = io { get("/voices") }
                 val rows = got.optJSONArray("voices") ?: JSONArray()
                 val list = ArrayList<AiVoice>(rows.length())
                 for (i in 0 until rows.length()) {
@@ -186,19 +192,21 @@ class AiDubViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(running = true, stage = getApplication<Application>().getString(R.string.aiDub_queued), fraction = 0f, error = null) }
         poll = viewModelScope.launch {
             try {
-                val made = post(
-                    "/voicejobs",
-                    JSONObject().put("voiceId", now.voice).put("text", now.text.trim()),
-                )
+                val made = io {
+                    post(
+                        "/voicejobs",
+                        JSONObject().put("voiceId", now.voice).put("text", now.text.trim()),
+                    )
+                }
                 val id = made.optLong("id")
                 if (id <= 0) throw IllegalStateException(getApplication<Application>().getString(R.string.aiDub_didNotStart))
                 var seen = 0.0
                 while (true) {
                     delay(3_000)
-                    val job = get("/voicejobs/$id")
+                    val job = io { get("/voicejobs/$id") }
                     when (job.optString("status")) {
                         "ready" -> {
-                            val file = download(job, id)
+                            val file = io { download(job, id) }
                             _ui.update { it.copy(running = false, text = "", stage = "", fraction = 0f) }
                             editor.placeSound(
                                 file.absolutePath, at,

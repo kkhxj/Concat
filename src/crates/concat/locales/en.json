@@ -1356,5 +1356,17 @@
   "voices.styles": "Styles",
   "voices.stylesHint": "A style is a voice with effects on it. Pick one to write in it: the effects go on the speech clip, where you can change them.",
   "voices.voices": "Voices",
-  "voices.yours": "Your voices"
+  "voices.yours": "Your voices",
+  "update.badHash": "The download did not match the server's checksum — nothing was installed.",
+  "update.downloading": "Downloading",
+  "update.install": "Install",
+  "update.later": "Later",
+  "update.message": "Version {0} is out — you are on {1}.",
+  "update.missing": "The downloaded package is gone. Try again.",
+  "update.needPermission": "Allow installing unknown apps for this app, then tap Update again.",
+  "update.noInstaller": "No app on this phone can open an installation package.",
+  "update.noLink": "The server did not give a download link.",
+  "update.size": "Download size {0}",
+  "update.start": "Update",
+  "update.title": "Update available"
 }

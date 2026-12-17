@@ -10,6 +10,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.Modifier
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -18,8 +21,11 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import app.concat.editor.engine.Wakefulness
 import app.concat.editor.ui.EngineFailedScreen
+import app.concat.editor.ui.UpdateGate
+import app.concat.editor.ui.UpdateViewModel
 import app.concat.editor.ui.editor.EditorScreen
 import app.concat.editor.ui.projects.ProjectsScreen
 import app.concat.editor.ui.settings.SettingsScreen
@@ -61,28 +67,34 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             ConcatTheme {
+                // Asked once when the app opens, before any account is involved: an upgrade
+                // has to be reachable from the projects list, not only from inside an edit.
+                val update: UpdateViewModel = viewModel()
                 var open by rememberSaveable { mutableStateOf(opening) }
                 var tool by rememberSaveable { mutableStateOf(openingTool) }
                 // A new editor each time a project opens, even the same one again.
                 var session by rememberSaveable { mutableIntStateOf(0) }
                 var settings by rememberSaveable { mutableStateOf(false) }
                 val path = open
-                if (path == null && settings) {
-                    SettingsScreen(onBack = { settings = false })
-                } else if (path == null) {
-                    ProjectsScreen(
-                        onOpen = { project, startTool ->
-                            session += 1
-                            tool = startTool
-                            open = project
-                        },
-                        onSettings = { settings = true },
-                    )
-                } else {
-                    EditorScreen(path, session, onClosed = {
-                        open = null
-                        tool = null
-                    }, startTool = tool)
+                Box(Modifier.fillMaxSize()) {
+                    if (path == null && settings) {
+                        SettingsScreen(onBack = { settings = false })
+                    } else if (path == null) {
+                        ProjectsScreen(
+                            onOpen = { project, startTool ->
+                                session += 1
+                                tool = startTool
+                                open = project
+                            },
+                            onSettings = { settings = true },
+                        )
+                    } else {
+                        EditorScreen(path, session, onClosed = {
+                            open = null
+                            tool = null
+                        }, startTool = tool)
+                    }
+                    UpdateGate(update)
                 }
             }
         }

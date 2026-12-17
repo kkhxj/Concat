@@ -5,5 +5,7 @@
      gallery, and the log Settings shares. -->
 <paths>
     <cache-path name="exports" path="exports/" />
+    <!-- What the updater's download may be handed to the system installer. -->
+    <cache-path name="updates" path="updates/" />
     <files-path name="logs" path="app.concat.editor/logs/" />
 </paths>
