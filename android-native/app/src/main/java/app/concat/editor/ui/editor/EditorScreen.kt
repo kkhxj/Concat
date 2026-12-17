@@ -109,7 +109,7 @@ import kotlinx.coroutines.delay
 private enum class Menu { Root, Audio, Text }
 
 /** A tool's options, open above the toolbar. */
-private enum class Panel { Speed, Volume, Opacity, Fade, Crop, Mask, Animation, TextNew, TextEdit, Effects, Filters, Transitions, Aspect, Background, Captions, Speech, Voiceover, Stickers, Cover }
+private enum class Panel { Speed, Volume, Opacity, Fade, Crop, Mask, Animation, TextNew, TextEdit, Effects, Filters, Transitions, Aspect, Background, Captions, Speech, Voiceover, AiDub, Stickers, Cover }
 
 /** The panels that belong to the selected clip, closed when it is let go. */
 private val CLIP_PANELS = setOf(Panel.Speed, Panel.Volume, Panel.Opacity, Panel.Fade, Panel.Crop, Panel.Mask, Panel.Animation, Panel.TextEdit, Panel.Effects, Panel.Filters)
@@ -143,6 +143,10 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
     val voiceover: VoiceoverViewModel = viewModel(
         key = "$path#$session#voiceover",
         factory = viewModelFactory { initializer { VoiceoverViewModel(application) } },
+    )
+    val aiDub: AiDubViewModel = viewModel(
+        key = "$path#$session#aidub",
+        factory = viewModelFactory { initializer { AiDubViewModel(application) } },
     )
     val catalogue: CatalogueViewModel = viewModel(
         key = "catalogue",
@@ -396,6 +400,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                                 Panel.Captions -> CaptionsSheet(captions, model, preferClip = selected?.id, onDismiss = close)
                                 Panel.Speech -> SpeechSheet(speech, model, onDismiss = close)
                                 Panel.Voiceover -> VoiceoverSheet(voiceover, model, onDismiss = close)
+                                Panel.AiDub -> AiDubSheet(aiDub, model, onDismiss = close)
                                 null -> Unit
                             }
                         }
@@ -653,6 +658,7 @@ private fun toolsFor(selected: Clip?, menu: Menu, mainTrackId: String?, panel: P
                 Tool(ConcatIcons.Import, stringResource(R.string.sounds_sounds), onClick = a.addAudio),
                 Tool(ConcatIcons.Mic, stringResource(R.string.voiceover_title), active = panel == Panel.Voiceover, onClick = open(Panel.Voiceover)),
                 Tool(ConcatIcons.Waveform, stringResource(R.string.speech_textToSpeech), active = panel == Panel.Speech, onClick = open(Panel.Speech)),
+                Tool(ConcatIcons.Sparkle, stringResource(R.string.aiDub_title), active = panel == Panel.AiDub, onClick = open(Panel.AiDub)),
                 Tool(ConcatIcons.Rows, stringResource(R.string.captions_captions), active = panel == Panel.Captions, onClick = open(Panel.Captions)),
             )
             Menu.Text -> listOf(
