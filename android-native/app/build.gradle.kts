@@ -32,12 +32,12 @@ android {
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
-        // The shipping app's id: this replaces the Slint app on the phone.
-        applicationId = "app.concat.editor"
+        // ZX 自建：换包名以便与官方包并存（官方那颗留着当对照）。FileProvider 用 ${applicationId}，自动跟。
+        applicationId = "app.concat.editor.zx"
         minSdk = 26
         targetSdk = 35
         versionCode = concatVersionCode
-        versionName = concatVersion
+        versionName = "$concatVersion-zx"
         ndk { abiFilters += abis }
         buildConfigField("boolean", "ENGINE_BINDINGS", hasEngineBindings.toString())
         // CI's emulator build only (-Psmoke=true): exports a pushed clip on
