@@ -1,0 +1,615 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah
+
+package app.concat.editor.ui.editor
+
+import android.app.Application
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
+import app.concat.editor.R
+import app.concat.editor.api.Clip
+import app.concat.editor.api.ClipKind
+import app.concat.editor.api.ProjectView
+import app.concat.editor.api.ZxAuth
+import app.concat.editor.ui.Palette
+import app.concat.editor.ui.components.ToolPanel
+import app.concat.editor.ui.theme.ConcatColors
+import java.io.File
+import java.net.HttpURLConnection
+import java.security.MessageDigest
+import java.net.URL
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+
+/** One picture the platform's material library holds: a character's sheet, a room, a scene it made. */
+data class ScenePic(val id: Long, val name: String)
+
+/**
+ * The sheet's own state. The picks stay with it (one per open project), so a person who
+ * closes the sheet to keep editing and comes back finds the same character and the same
+ * room still chosen - and a scene that finished generating while they were gone.
+ */
+data class SwapSceneUi(
+    val signedIn: Boolean = false,
+    val loading: Boolean = false,
+    val roles: List<ScenePic> = emptyList(),
+    val boards: List<ScenePic> = emptyList(),
+    /** Scenes generated for this clip's material before: same room, no new money. */
+    val made: List<ScenePic> = emptyList(),
+    val canGenerate: Boolean = false,
+    val error: String? = null,
+    /** `running` / `done` / `failed` while a scene picture is on its way, else empty. */
+    val genStatus: String = "",
+    val genProgress: Int = 0,
+    val genError: String? = null,
+    /** The scene just generated, so the tile can be picked without another ask. */
+    val fresh: Long = 0,
+    /** Longest span the platform takes for one shot, seconds; 0 while unknown. */
+    val maxSec: Double = 0.0,
+    val pics: Map<Long, ImageBitmap> = emptyMap(),
+    val sending: Boolean = false,
+) {
+    val generating: Boolean get() = genStatus == "running"
+}
+
+/**
+ * 换人换背景 (12-19): this clip's picture goes to the platform, which cuts that span and
+ * regenerates it - another person in it, another room behind them - and the phone puts the
+ * result back on the same clip.
+ *
+ * Two decisions here are the person's, not the app's: *which* character (the four-view
+ * sheet the library holds) and *which* room - a ready board, one generated from a sentence,
+ * or the room the clip already shows. The sentence is never sent as typed: the platform
+ * rewrites it against the clip's first frame first (`/scene`, polished server-side), because
+ * a hand-written requirement is not what a generator wants (12-18 人令).
+ *
+ * The generation itself belongs to [EditorViewModel], not to this sheet: pressing 执行 closes
+ * the sheet, the job keeps running with the person editing other clips, and its progress is
+ * drawn on the clip in the timeline. A shot is minutes long - a sheet that waited on it would
+ * hold the whole editor still (12-18 人令:「一直卡在那个窗口，体验不好」).
+ */
+class SwapSceneViewModel(application: Application) : AndroidViewModel(application) {
+    private val _ui = MutableStateFlow(SwapSceneUi(signedIn = ZxAuth.token().isNotBlank()))
+    val ui: StateFlow<SwapSceneUi> = _ui
+    private var gen: Job? = null
+
+    /** Which material the last ask was about, so a second ask is cheap. */
+    private var video: Long = 0
+    private var sha: String = ""
+
+    /** The file whose identity is cached, and its SHA-256. */
+    private var hashed: Pair<String, String>? = null
+
+    private companion object {
+        const val POLL_MS = 2_000L
+        /** A scene picture that has not answered in this long is not coming. */
+        const val MAX_WAIT_SECONDS = 420.0
+    }
+
+    private suspend fun <T> io(work: () -> T): T = withContext(Dispatchers.IO) { work() }
+
+    /** The sheet opened (or came back to): what the library holds, and what this clip used before. */
+    fun load(view: ProjectView, clip: Clip) {
+        val token = ZxAuth.token()
+        _ui.update { it.copy(signedIn = token.isNotBlank(), loading = token.isNotBlank(), error = null) }
+        if (token.isBlank()) return
+        viewModelScope.launch {
+            val catalog = runCatching { io { get("/scene/chars") } }.getOrElse { why ->
+                if (why is CancellationException) throw why
+                _ui.update { it.copy(loading = false, error = show(why)) }
+                return@launch
+            }
+            val roles = pics(catalog.optJSONArray("roles"))
+            val boards = pics(catalog.optJSONArray("boards"))
+            val free = catalog.optBoolean("canGenerate")
+            _ui.update { it.copy(loading = false, roles = roles, boards = boards, canGenerate = free) }
+            val who = identify(view, clip)
+            if (who.first <= 0 && who.second.isBlank()) {
+                _ui.update { it.copy(error = text(R.string.swap_missing)) }
+                return@launch
+            }
+            val mine = runCatching { io { get("/scene?${query(who.first, who.second)}") } }.getOrNull()
+            val wire = runCatching { io { get("/swap?${query(who.first, who.second)}") } }.getOrNull()
+            val made = pics(mine?.optJSONArray("recent"))
+            _ui.update {
+                it.copy(
+                    made = made,
+                    maxSec = wire?.optDouble("maxSec", 0.0) ?: it.maxSec,
+                    // 通道没接的时候要说实话，⛔把按钮灰掉不吭声
+                    error = if (wire != null && !wire.optBoolean("canRun", true)) text(R.string.swap_noChannel) else it.error,
+                )
+            }
+        }
+    }
+
+    /** The clip's file, as the project knows it. */
+    private fun file(view: ProjectView, clip: Clip): File? =
+        view.media.firstOrNull { it.id == clip.mediaId }?.path?.let(::File)?.takeIf { it.isFile }
+
+    /** The platform's row when the name carries one (a link fetch), the file's own digest otherwise. */
+    private suspend fun identify(view: ProjectView, clip: Clip): Pair<Long, String> {
+        val f = file(view, clip) ?: return 0L to ""
+        val quick = Regex("link-(\\d+)-").find(f.name)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        if (quick > 0L) {
+            video = quick
+            sha = ""
+            return quick to ""
+        }
+        val hit = hashed
+        if (hit != null && hit.first == f.absolutePath) {
+            sha = hit.second
+            return 0L to hit.second
+        }
+        val digest = runCatching { io { sha256(f) } }.getOrDefault("")
+        if (digest.isBlank()) return 0L to ""
+        hashed = f.absolutePath to digest
+        video = 0L
+        sha = digest
+        return 0L to digest
+    }
+
+    private fun query(id: Long, digest: String): String = if (id > 0) "video=$id" else "sha=$digest"
+
+    /** The span this clip reads of its file, in the file's own seconds: what the platform cuts. */
+    fun window(clip: Clip): Pair<Double, Double> {
+        val rate = clip.speed.coerceAtLeast(1e-6)
+        val from = clip.sourceStart.coerceAtLeast(0.0)
+        return from to (from + clip.duration * rate).coerceAtLeast(from + 0.2)
+    }
+
+    /** One scene picture from a sentence: the platform rewrites the sentence first, then draws. */
+    fun generate(want: String) {
+        val clean = want.trim()
+        if (clean.isBlank() || (video <= 0 && sha.isBlank())) return
+        gen?.cancel()
+        _ui.update { it.copy(genStatus = "running", genProgress = 0, genError = null) }
+        val body = JSONObject()
+        if (video > 0) body.put("video", video) else body.put("sha", sha)
+        body.put("requirement", clean)
+        gen = viewModelScope.launch {
+            val started = runCatching { io { post("/scene", body) } }.getOrElse { why ->
+                if (why is CancellationException) throw why
+                _ui.update { it.copy(genStatus = "failed", genError = show(why)) }
+                return@launch
+            }
+            val job = started.optLong("job", 0L)
+            if (!started.optBoolean("started") || job <= 0L) {
+                // A ready board answers here with the picture already chosen: nothing to wait for.
+                val asset = started.optJSONObject("asset")
+                if (started.optString("status") == "done" && asset != null) {
+                    val id = asset.optLong("id", 0L)
+                    _ui.update { it.copy(genStatus = "done", fresh = id) }
+                } else {
+                    _ui.update { it.copy(genStatus = "failed", genError = started.optString("err").ifBlank { text(R.string.swap_sceneNotStarted) }) }
+                }
+                return@launch
+            }
+            val began = System.currentTimeMillis()
+            while (true) {
+                delay(POLL_MS)
+                val answer = runCatching { io { get("/scene?job=$job") } }.getOrNull() ?: continue
+                when (answer.optString("status")) {
+                    "done" -> {
+                        val id = answer.optJSONObject("asset")?.optLong("id", 0L) ?: 0L
+                        val pic = if (id > 0) ScenePic(id, text(R.string.swap_madeNow)) else null
+                        _ui.update {
+                            it.copy(
+                                genStatus = "done",
+                                fresh = id,
+                                made = if (pic == null) it.made else listOf(pic) + it.made.filter { p -> p.id != id },
+                            )
+                        }
+                        if (id > 0) thumb(id)
+                        return@launch
+                    }
+                    "failed", "missing" -> {
+                        _ui.update { it.copy(genStatus = "failed", genError = answer.optString("err").ifBlank { text(R.string.swap_sceneNotStarted) }) }
+                        return@launch
+                    }
+                    else -> _ui.update { it.copy(genProgress = maxOf(it.genProgress, answer.optInt("progress", 0))) }
+                }
+                if ((System.currentTimeMillis() - began) / 1000.0 > MAX_WAIT_SECONDS) {
+                    _ui.update { it.copy(genStatus = "failed", genError = text(R.string.swap_sceneTooSlow)) }
+                    return@launch
+                }
+            }
+        }
+    }
+
+    /** A picture's thumbnail: fetched once, kept while the project is open. */
+    fun thumb(id: Long) {
+        if (id <= 0 || _ui.value.pics.containsKey(id)) return
+        viewModelScope.launch {
+            val painted = runCatching { io { ZxAuth.picture("/scene/img?id=$id", cacheKey = "scene-$id") } }.getOrNull() ?: return@launch
+            _ui.update { if (it.pics.containsKey(id)) it else it.copy(pics = it.pics + (id to painted.asImageBitmap())) }
+        }
+    }
+
+    /**
+     * 执行: the ask goes to the project's model, and the sheet is done with it.
+     *
+     * [audio] is `orig`, `none`, or `clip:<id>` for another clip on the timeline whose sound
+     * is wanted: the platform takes sound from a material of its own, so that clip's file is
+     * named the same two ways - its link row, or its digest. A sound only this phone holds
+     * has no row to name, and the platform says so in its own words.
+     */
+    fun send(model: EditorViewModel, view: ProjectView, clip: Clip, char: Long, scene: Long, audio: String) {
+        val f = file(view, clip) ?: run {
+            _ui.update { it.copy(error = text(R.string.swap_noLocalFile)) }
+            return
+        }
+        val span = window(clip)
+        _ui.update { it.copy(sending = true, error = null) }
+        viewModelScope.launch {
+            val who = identify(view, clip)
+            if (who.first <= 0L && who.second.isBlank()) {
+                _ui.update { it.copy(sending = false, error = text(R.string.swap_missing)) }
+                return@launch
+            }
+            val digest = who.second.ifBlank {
+                // A link clip names its own row; the platform needs nothing else.
+                if (who.first > 0) "" else runCatching { io { sha256(f) } }.getOrDefault("")
+            }
+            val sound = if (!audio.startsWith("clip:")) audio else {
+                val other = view.clip(audio.removePrefix("clip:"))
+                val of = other?.let { file(view, it) }
+                val quick = of?.name?.let { Regex("link-(\\d+)-").find(it)?.groupValues?.get(1)?.toLongOrNull() } ?: 0L
+                if (quick > 0L) quick.toString() else of?.let { runCatching { io { sha256(it) } }.getOrDefault("orig") }.orEmpty()
+            }
+            model.swap(
+                SwapRequest(
+                    clipId = clip.id,
+                    video = who.first,
+                    sha = digest,
+                    from = span.first,
+                    to = span.second,
+                    char = char,
+                    scene = scene,
+                    audio = sound.ifBlank { "orig" },
+                ),
+            )
+            _ui.update { it.copy(sending = false, genStatus = "") }
+        }
+    }
+
+    /** Back to a blank slate for the next clip: only the picks that would mislead. */
+    fun stop() {
+        gen?.cancel()
+        gen = null
+    }
+
+    fun detach() = stop()
+
+    override fun onCleared() {
+        stop()
+        super.onCleared()
+    }
+
+    private fun pics(array: org.json.JSONArray?): List<ScenePic> {
+        if (array == null) return emptyList()
+        val out = ArrayList<ScenePic>(array.length())
+        for (i in 0 until array.length()) {
+            val o = array.optJSONObject(i) ?: continue
+            val id = o.optLong("id", 0L)
+            if (id <= 0) continue
+            out += ScenePic(id, o.optString("name").ifBlank { "#$id" })
+        }
+        return out
+    }
+
+    // -- the wire, the shape the other platform panels use --
+
+    private fun open(method: String, path: String): HttpURLConnection {
+        val link = URL(ZxAuth.baseUrl() + path).openConnection() as HttpURLConnection
+        link.requestMethod = method
+        link.connectTimeout = 15_000
+        link.readTimeout = 60_000
+        link.instanceFollowRedirects = true
+        ZxAuth.token().takeIf { it.isNotBlank() }?.let { link.setRequestProperty("Authorization", "Bearer $it") }
+        return link
+    }
+
+    private fun get(path: String): JSONObject {
+        val link = open("GET", path)
+        try {
+            val code = link.responseCode
+            val body = (if (code in 200..299) link.inputStream else link.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
+            if (code == 401) signedOut()
+            if (code !in 200..299) throw IllegalStateException("$code ${reject(body)}")
+            return JSONObject(body)
+        } finally {
+            link.disconnect()
+        }
+    }
+
+    private fun post(path: String, body: JSONObject): JSONObject {
+        val link = open("POST", path)
+        try {
+            link.doOutput = true
+            link.setRequestProperty("Content-Type", "application/json")
+            link.outputStream.use { it.write(body.toString().toByteArray()) }
+            val code = link.responseCode
+            val text = (if (code in 200..299) link.inputStream else link.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
+            if (code == 401) signedOut()
+            if (code !in 200..299) throw IllegalStateException("$code ${reject(text)}")
+            return JSONObject(text.ifBlank { "{}" })
+        } finally {
+            link.disconnect()
+        }
+    }
+
+    private fun sha256(f: File): String {
+        val d = MessageDigest.getInstance("SHA-256")
+        f.inputStream().use { input ->
+            val buf = ByteArray(1 shl 20)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                d.update(buf, 0, n)
+            }
+        }
+        return d.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun reject(body: String): String = runCatching { JSONObject(body).optString("err") }.getOrNull().orEmpty()
+
+    private fun show(error: Throwable): String {
+        val said = error.message.orEmpty()
+        val why = said.substringAfter(' ').trim()
+        return if (why.isNotBlank() && !why.startsWith("<")) why else text(R.string.swap_didNotWork)
+    }
+
+    private fun signedOut() {
+        ZxAuth.drop()
+        _ui.update { it.copy(signedIn = false, loading = false, sending = false) }
+    }
+
+    private fun text(id: Int): String = getApplication<Application>().getString(id)
+    private fun text(id: Int, vararg args: Any): String = getApplication<Application>().getString(id, *args)
+}
+
+/**
+ * The sheet: character, room, whose sound, 执行. Tiles rather than names, because a person
+ * picks a face and a room by looking at them; a sentence rather than a menu for the room
+ * when nothing ready will do.
+ */
+@Composable
+fun SwapSceneSheet(vm: SwapSceneViewModel, model: EditorViewModel, view: ProjectView, clip: Clip, job: SwapJob?, onDismiss: () -> Unit) {
+    val ui by vm.ui.collectAsStateWithLifecycle()
+    LaunchedEffect(clip.id, clip.mediaId) { vm.load(view, clip) }
+    val close = {
+        vm.detach()
+        onDismiss()
+    }
+    val span = vm.window(clip)
+    var char by remember { mutableLongStateOf(0L) }
+    var scene by remember { mutableLongStateOf(0L) }
+    var audio by remember { mutableStateOf("orig") }
+    var typed by remember { mutableStateOf("") }
+    ToolPanel(stringResource(R.string.swap_title), onClose = close, scroll = false, padding = PaddingValues(0.dp)) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp).heightIn(max = 560.dp).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(stringResource(R.string.swap_hint, "%.2f".format(span.first), "%.2f".format(span.second)), color = Palette.muted, fontSize = 11.sp)
+            when {
+                !ui.signedIn -> Text(stringResource(R.string.swap_signedOut), color = ConcatColors.warn, fontSize = 12.sp)
+                ui.loading -> JobProgress(stringResource(R.string.swap_loading), 0f)
+            }
+            ui.error?.let { Text(it, color = ConcatColors.warn, fontSize = 12.sp) }
+            job?.let { running ->
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    when (running.status) {
+                        "failed" -> {
+                            Text(running.error ?: stringResource(R.string.swap_didNotWork), color = ConcatColors.warn, fontSize = 12.sp)
+                            OutlinedButton(
+                                onClick = {
+                                    model.dropSwap(clip.id)
+                                    vm.send(model, view, clip, char, scene, audio)
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text(stringResource(R.string.swap_retry)) }
+                        }
+                        "pulling" -> JobProgress(stringResource(R.string.swap_pulling), 0.95f)
+                        else -> JobProgress(
+                            if (running.status == "queued" && running.ahead > 0) {
+                                stringResource(R.string.swap_queued, running.ahead)
+                            } else {
+                                running.stage.ifBlank { stringResource(R.string.swap_working) }
+                            },
+                            running.progress / 100f,
+                        )
+                    }
+                }
+            }
+            if (ui.signedIn) {
+                SectionLabel(stringResource(R.string.swap_char))
+                PicRow(
+                    pics = listOf(ScenePic(0, stringResource(R.string.swap_charNone))) + ui.roles,
+                    selected = char,
+                    thumbs = ui.pics,
+                    onLoad = vm::thumb,
+                    onPick = { char = it },
+                )
+                if (ui.roles.isEmpty() && !ui.loading) {
+                    Text(stringResource(R.string.swap_noRoles), color = Palette.muted, fontSize = 11.sp)
+                }
+                SectionLabel(stringResource(R.string.swap_scene))
+                PicRow(
+                    pics = listOf(ScenePic(0, stringResource(R.string.swap_sceneNone))) + ui.boards + ui.made,
+                    selected = scene,
+                    thumbs = ui.pics,
+                    onLoad = vm::thumb,
+                    onPick = { scene = it },
+                )
+                OutlinedTextField(
+                    value = typed,
+                    onValueChange = { typed = it },
+                    label = { Text(stringResource(R.string.swap_requirement)) },
+                    placeholder = { Text(stringResource(R.string.swap_requirementHint), color = Palette.muted, fontSize = 11.sp) },
+                    modifier = Modifier.fillMaxWidth(),
+                    maxLines = 3,
+                    enabled = ui.canGenerate && !ui.generating,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { vm.generate(typed) },
+                        enabled = ui.canGenerate && !ui.generating && typed.isNotBlank(),
+                    ) { Text(stringResource(if (scene > 0 && ui.fresh > 0) R.string.swap_again else R.string.swap_make)) }
+                    if (ui.generating) {
+                        Text(stringResource(R.string.swap_making, ui.genProgress), color = Palette.accent, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                    } else if (!ui.canGenerate && !ui.loading && ui.signedIn) {
+                        Text(stringResource(R.string.swap_noChannel), color = Palette.muted, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+                ui.genError?.let { Text(it, color = ConcatColors.warn, fontSize = 12.sp) }
+                SectionLabel(stringResource(R.string.swap_audio))
+                // Another lane's sound over this clip's own span on the timeline (人令 12-18：
+                // 「如果有双音频的话，肯定还是要选一下的」)——⛔替人挑一条。
+                val others = view.clips.filter {
+                    it.id != clip.id && it.kind == ClipKind.Audio && it.start < clip.end && it.end > clip.start
+                }
+                ChoiceChips(
+                    options = listOf("orig", "none"),
+                    selected = audio,
+                    label = { stringResource(if (it == "orig") R.string.swap_audioOrig else R.string.swap_audioNone) },
+                    onSelect = { audio = it },
+                )
+                if (others.isNotEmpty()) {
+                    // 双音轨时必须让人挑一条（12-18 人令）：⛔替人选
+                    SectionLabel(stringResource(R.string.swap_audioOther))
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        for (other in others.take(4)) {
+                            val chosen = audio == "clip:" + other.id
+                            FilterChip(selected = chosen, onClick = { audio = if (chosen) "orig" else "clip:" + other.id }, label = {
+                                Text(
+                                    other.name.ifBlank { stringResource(R.string.swap_audioClip) },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontSize = 12.sp,
+                                )
+                            })
+                        }
+                    }
+                }
+                val ready = char > 0L || scene > 0L
+                Button(
+                    onClick = { vm.send(model, view, clip, char, scene, audio); close() },
+                    enabled = ui.signedIn && ready && !ui.sending && job == null,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(stringResource(if (ui.sending) R.string.swap_sending else R.string.swap_run))
+                }
+                if (!ready) Text(stringResource(R.string.swap_pickFirst), color = Palette.muted, fontSize = 11.sp)
+                if (ui.maxSec > 0 && span.second - span.first > ui.maxSec) {
+                    Text(stringResource(R.string.swap_tooLong, "%.0f".format(ui.maxSec)), color = ConcatColors.warn, fontSize = 12.sp)
+                }
+            }
+        }
+    }
+}
+
+/** A row of picture tiles; the first entry (id 0) is a word, not a picture: 不换人 / 原片房间. */
+@Composable
+private fun PicRow(pics: List<ScenePic>, selected: Long, thumbs: Map<Long, ImageBitmap>, onLoad: (Long) -> Unit, onPick: (Long) -> Unit) {
+    LaunchedEffect(pics.map { it.id }) { pics.forEach { if (it.id > 0) onLoad(it.id) } }
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        for (pic in pics) {
+            val picked = pic.id == selected
+            val word = pic.id == 0L
+            Column(horizontalAlignment = Alignment.Start, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Box(
+                    Modifier
+                        .size(if (word) 64.dp else 74.dp, 64.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (word) Palette.raised else Palette.surface)
+                        .border(if (picked) 2.dp else 1.dp, if (picked) ConcatColors.accent else ConcatColors.line, RoundedCornerShape(10.dp))
+                        .clickable { onPick(pic.id) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val painted = thumbs[pic.id]
+                    when {
+                        painted != null -> Image(
+                            painted,
+                            contentDescription = pic.name,
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Crop,
+                        )
+                        word -> Text(pic.name, fontSize = 10.sp, color = Palette.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        else -> Text("…", color = Palette.muted, fontSize = 14.sp)
+                    }
+                }
+                if (!word) {
+                    Text(
+                        pic.name,
+                        fontSize = 9.sp,
+                        color = if (picked) ConcatColors.accent else Palette.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.width(74.dp),
+                    )
+                }
+            }
+        }
+    }
+}

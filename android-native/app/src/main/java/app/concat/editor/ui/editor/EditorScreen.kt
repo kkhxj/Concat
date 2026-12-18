@@ -109,10 +109,10 @@ import kotlinx.coroutines.delay
 private enum class Menu { Root, Audio, Text }
 
 /** A tool's options, open above the toolbar. */
-private enum class Panel { Speed, Volume, Opacity, Fade, Crop, Mask, Animation, TextNew, TextEdit, Effects, Filters, Transitions, Aspect, Background, Captions, Speech, Voiceover, AiDub, Stickers, Cover, MediaChoice, Grab, WordTrim }
+private enum class Panel { Speed, Volume, Opacity, Fade, Crop, Mask, Animation, TextNew, TextEdit, Effects, Filters, Transitions, Aspect, Background, Captions, Speech, Voiceover, AiDub, Stickers, Cover, MediaChoice, Grab, WordTrim, SwapScene }
 
 /** The panels that belong to the selected clip, closed when it is let go. */
-private val CLIP_PANELS = setOf(Panel.Speed, Panel.Volume, Panel.Opacity, Panel.Fade, Panel.Crop, Panel.Mask, Panel.Animation, Panel.TextEdit, Panel.Effects, Panel.Filters, Panel.WordTrim)
+private val CLIP_PANELS = setOf(Panel.Speed, Panel.Volume, Panel.Opacity, Panel.Fade, Panel.Crop, Panel.Mask, Panel.Animation, Panel.TextEdit, Panel.Effects, Panel.Filters, Panel.WordTrim, Panel.SwapScene)
 
 /** One tool of the bottom toolbar. */
 private class Tool(val icon: ImageVector, val label: String, val enabled: Boolean = true, val active: Boolean = false, val onClick: () -> Unit)
@@ -159,6 +159,11 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
     val wordTrim: WordTrimViewModel = viewModel(
         key = "$path#$session#wordtrim",
         factory = viewModelFactory { initializer { WordTrimViewModel(application) } },
+    )
+    // 换人换背景：抽屉里的选项可以丢，跑着的那一枪不能丢（12-19）。
+    val swapScene: SwapSceneViewModel = viewModel(
+        key = "$path#$session#swapscene",
+        factory = viewModelFactory { initializer { SwapSceneViewModel(application) } },
     )
     val catalogue: CatalogueViewModel = viewModel(
         key = "catalogue",
@@ -269,6 +274,8 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                 name = view?.name ?: "",
                 resolution = view?.let { resolutionLabel(it) } ?: "",
                 canExport = view != null && view.clips.isNotEmpty(),
+                swapped = ui.swapped != null,
+                onUndoSwap = { model.undoSwap() },
                 onClose = { model.close(onClosed) },
                 onRename = { renaming = true },
                 onExport = { exporting = true },
@@ -366,6 +373,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                                 panel = Panel.Cover
                             },
                             cover = coverImage,
+                            swaps = ui.swaps,
                         )
                     }
                     // 加素材的浮标：钉在屏幕右边，⛔跟着时间轴滑走（人和剪映的心智都是"随时能加"）。
@@ -435,6 +443,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                                 )
                                 Panel.Grab -> LinkGrabSheet(grab, model, onDismiss = close)
                                 Panel.WordTrim -> selected?.let { clip -> view?.let { v -> WordTrimSheet(wordTrim, model, v, clip, onDismiss = close) } }
+                                Panel.SwapScene -> selected?.let { clip -> view?.let { v -> SwapSceneSheet(swapScene, model, v, clip, ui.swaps[clip.id], onDismiss = close) } }
                                 null -> Unit
                             }
                         }
@@ -463,6 +472,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                                 else pickReplacement.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                             },
                             reversing = ui.reversing,
+                            swaps = ui.swaps,
                             view = view,
                             selectMain = { model.selectAtPlayhead(mainTrackId) },
                             split = {
@@ -531,6 +541,9 @@ private fun TopBar(
     name: String,
     resolution: String,
     canExport: Boolean,
+    /** A generated clip just went onto the timeline: 撤销 is offered while nothing else moved. */
+    swapped: Boolean,
+    onUndoSwap: () -> Unit,
     onClose: () -> Unit,
     onRename: () -> Unit,
     onExport: () -> Unit,
@@ -552,6 +565,20 @@ private fun TopBar(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(resolution, style = ConcatType.badge.copy(fontSize = 11.sp), color = ConcatColors.fg)
                     ConcatIcon(ConcatIcons.ChevronDown, tint = ConcatColors.fgMuted, size = 14.dp)
+                }
+            }
+        }
+        if (swapped) {
+            // A 顶栏 chip rather than a toast that vanishes: the way back is offered as long as
+            // it is still the way back (any other edit takes it away, see EditorViewModel.change).
+            Box(
+                Modifier.height(28.dp).clip(RoundedCornerShape(Radii.sm)).background(ConcatColors.accentSoft)
+                    .clickable(onClickLabel = stringResource(R.string.swap_replaced), onClick = onUndoSwap).padding(horizontal = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ConcatIcon(ConcatIcons.Check, tint = ConcatColors.accent, size = 14.dp)
+                    Text(stringResource(R.string.swap_swappedChip), style = ConcatType.badge.copy(fontSize = 11.sp), color = ConcatColors.fg)
                 }
             }
         }
@@ -650,6 +677,8 @@ private class ToolActions(
     val replace: (Boolean) -> Unit,
     /** The clip a reverse is being written for, and how far it is. */
     val reversing: Pair<String, Float>?,
+    /** The clips whose 换人换背景 shot is in flight, by clip: the tool says so on its label. */
+    val swaps: Map<String, SwapJob>,
     /** The project as it stands: which files are a template's slots. */
     val view: ProjectView?,
     val selectMain: () -> Unit,
@@ -726,6 +755,19 @@ private fun toolsFor(selected: Clip?, menu: Menu, mainTrackId: String?, panel: P
         add(Tool(ConcatIcons.Split, stringResource(R.string.phoneEditor_split), onClick = a.split))
         // 圈词粗裁（12-18）：拖两端是精修，认词是"我要中间那句"
         if (sound) add(Tool(ConcatIcons.TrimFollow, stringResource(R.string.wordTrim_title), active = panel == Panel.WordTrim, onClick = open(Panel.WordTrim)))
+        // 换人换背景（12-19）：排在按词裁剪后面、速度前面（人令 12-18 就是这个位置）。
+        // 只吃视频格：一条静图没有可换的房间和动作。跑着的时候按钮本身也报进度。
+        if (selected.kind == ClipKind.Video) {
+            val shot = a.swaps[selected.id]
+            val label = when (shot?.status) {
+                "failed" -> stringResource(R.string.swap_failedBadge)
+                "queued" -> stringResource(R.string.swap_queuedOnly)
+                "pulling" -> stringResource(R.string.swap_pulling)
+                null, "done" -> null
+                else -> stringResource(R.string.swap_running, shot.progress)
+            }
+            add(Tool(ConcatIcons.Wand, label ?: stringResource(R.string.swap_title), active = panel == Panel.SwapScene, onClick = open(Panel.SwapScene)))
+        }
         if (selected.kind != ClipKind.Text) add(Tool(ConcatIcons.SpeedConstant, stringResource(R.string.common_speed), active = panel == Panel.Speed, onClick = open(Panel.Speed)))
         if (sound) add(Tool(ConcatIcons.Volume, stringResource(R.string.phoneCommon_volume), active = panel == Panel.Volume, onClick = open(Panel.Volume)))
         if (sound) add(Tool(ConcatIcons.Curves, stringResource(R.string.motion_fade), active = panel == Panel.Fade, onClick = open(Panel.Fade)))

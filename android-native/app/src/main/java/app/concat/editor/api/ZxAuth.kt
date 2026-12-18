@@ -6,6 +6,9 @@ package app.concat.editor.api
 import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -48,6 +51,8 @@ data class ZxSession(
  */
 object ZxAuth {
     private lateinit var prefs: SharedPreferences
+    /** Where downloaded pictures are kept, so a drawer's thumbnails are fetched once. */
+    private lateinit var images: File
     private val _session = MutableStateFlow(ZxSession())
 
     /** What the gate in `MainActivity` watches. */
@@ -65,6 +70,7 @@ object ZxAuth {
     fun init(app: Application) {
         if (::prefs.isInitialized) return
         prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        images = File(app.cacheDir, "zximg").apply { mkdirs() }
         _session.update {
             ZxSession(
                 base = prefs.getString(KEY_BASE, DEFAULT_BASE) ?: DEFAULT_BASE,
@@ -220,6 +226,80 @@ object ZxAuth {
         } finally {
             link.disconnect()
         }
+    }
+
+    /**
+     * A file the platform holds, down to [dest] - with byte progress. Used by
+     * 换人换背景 (12-19): the generated clip is fetched and put on the timeline in place of
+     * the clip it was made from, so the download is a step of a job the person can walk
+     * away from, not something a sheet waits on.
+     *
+     * Written beside its `.part` twin and moved at the end, so a line that dies halfway
+     * cannot leave a truncated clip that looks like a finished one. A 401 drops the
+     * session the same way the JSON calls do.
+     */
+    fun download(path: String, dest: File, onProgress: (done: Long, total: Long) -> Unit = { _, _ -> }): Long {
+        val link = open("GET", path)
+        link.readTimeout = 120_000
+        val part = File(dest.parentFile, dest.name + ".part")
+        try {
+            val code = link.responseCode
+            if (code == 401 && !path.startsWith("/auth/")) drop()
+            if (code !in 200..299) {
+                val body = runCatching { read(link, code) }.getOrDefault("")
+                throw IllegalStateException(said(code, body))
+            }
+            val total = maxOf(0L, link.contentLength.toLong())
+            var done = 0L
+            var mark = 0L
+            part.outputStream().use { out ->
+                link.inputStream.use { input ->
+                    val buf = ByteArray(1 shl 16)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        done += n
+                        if (done - mark >= 512 * 1024) {
+                            mark = done
+                            onProgress(done, total)
+                        }
+                    }
+                }
+            }
+            if (!part.renameTo(dest)) {
+                dest.delete()
+                if (!part.renameTo(dest)) throw IllegalStateException("could not put the file at ${dest.name}")
+            }
+            onProgress(done, if (total > 0) total else done)
+            return done
+        } catch (error: Exception) {
+            part.delete()
+            throw error
+        } finally {
+            link.disconnect()
+        }
+    }
+
+    /**
+     * A picture the platform holds (a role's sheet, a scene it generated), decoded small:
+     * a drawer shows thumbnails, and a 2000px PNG a screen 120dp wide does not need.
+     * Null when it cannot be had - a tile then simply stays empty.
+     */
+    fun picture(path: String, side: Int = 240, cacheKey: String): Bitmap? {
+        if (!::images.isInitialized) return null
+        val file = File(images, "${cacheKey.hashCode().toString(16)}.png")
+        if (!file.isFile) {
+            runCatching { download(path, file) }.getOrDefault(0L)
+            if (!file.isFile) return null
+        }
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = maxOf(1, maxOf(bounds.outWidth, bounds.outHeight) / side)
+        }
+        return BitmapFactory.decodeFile(file.absolutePath, options)
     }
 
     private fun read(link: HttpURLConnection, code: Int): String =

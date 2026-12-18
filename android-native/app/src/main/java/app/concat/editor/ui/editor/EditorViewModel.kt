@@ -24,6 +24,7 @@ import app.concat.editor.api.ProjectView
 import app.concat.editor.api.ShapeCard
 import app.concat.editor.api.errorMessage
 import app.concat.editor.api.wasCancelled
+import app.concat.editor.api.ZxAuth
 import app.concat.editor.concat
 import app.concat.editor.engine.PreviewBridge
 import app.concat.editor.export.ExportChoice
@@ -48,6 +49,41 @@ import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import org.json.JSONObject
 
+/**
+ * What 换人换背景 (12-19) asks the platform for, for one clip: the material's own seconds
+ * the clip reads, which character and which room to put there, and whose sound to keep.
+ * Kept on the job so a failed one can be run again without the person rebuilding the pick.
+ */
+data class SwapRequest(
+    val clipId: String,
+    /** The platform's row for this clip's file, when the name or a lookup gave one. */
+    val video: Long = 0,
+    /** Its SHA-256, which is what says "the same bytes" for a file the phone shot itself. */
+    val sha: String = "",
+    val from: Double,
+    val to: Double,
+    val char: Long = 0,
+    val scene: Long = 0,
+    /** `orig` (the clip's own sound), `none` (let the generator voice it) or a material. */
+    val audio: String = "orig",
+)
+
+/** One 换人换背景 job as the phone sees it: which clip it is for, and how far the platform got. */
+data class SwapJob(
+    val request: SwapRequest,
+    /** The platform's ledger row; 0 while the ask has not been accepted. */
+    val job: Long = 0,
+    /** `queued` / `running` / `pulling` (the bytes are on the wire) / `done` / `failed`. */
+    val status: String = "queued",
+    val progress: Int = 0,
+    val ahead: Int = 0,
+    /** What the platform says it is doing, in its own words. */
+    val stage: String = "",
+    val error: String? = null,
+    /** How much of the result has landed, in bytes (done and total). */
+    val fetched: Pair<Long, Long>? = null,
+)
+
 data class EditorUi(
     val view: ProjectView? = null,
     val selected: String? = null,
@@ -59,6 +95,10 @@ data class EditorUi(
     val message: String? = null,
     /** The clip a reverse is being written for, and how far it is (0..1). */
     val reversing: Pair<String, Float>? = null,
+    /** The 换人换背景 jobs running now, by clip: up to three at a time, one per clip. */
+    val swaps: Map<String, SwapJob> = emptyMap(),
+    /** A generated clip just went onto the timeline: the top bar offers 撤销 for it. */
+    val swapped: String? = null,
     /** Each title's and shape's block as the engine painted it, for the transform box. */
     val bounds: Map<String, ClipBounds> = emptyMap(),
     /** The Stickers page's cards, once the engine has said them. */
@@ -229,13 +269,18 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                     val view = body()
                     if (view != null) {
                         withContext(Dispatchers.IO) { preview?.refresh() }
+                        // Any edit that lands makes the top bar's 已替换·撤销 a lie: it would
+                        // now undo this edit and not the replacement. The replacement itself
+                        // is written in landSwap, which does not come through here.
                         _ui.update { ui ->
                             ui.copy(
                                 view = view,
                                 selected = ui.selected?.takeIf { view.clip(it) != null },
                                 position = ui.position.coerceAtMost(view.duration),
+                                swapped = null,
                             )
                         }
+                        pruneSwaps(view)
                     }
                 } catch (error: CancellationException) {
                     throw error
@@ -489,6 +534,184 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         change(t(R.string.export_replace)) {
             val file = withContext(Dispatchers.IO) { copyIn(uri) }
             api.clipsReplace(path, clip.id, file.absolutePath)
+        }
+    }
+
+    // -- 换人换背景 (12-19) --
+
+    /** The watch loop of each open job, by clip: one per clip, up to three clips at a time. */
+    private val swapLoops = mutableMapOf<String, Job>()
+
+    /**
+     * One clip's picture handed to the platform: it cuts that span, regenerates it with
+     * another person in another room, and the phone brings the clip back and puts it in
+     * place. Nothing here waits on it - the sheet is closed the moment this is called, the
+     * timeline draws the job on its clip, and the person keeps editing (12-18 人令:
+     * 「点完执行之后，那个框就把它收了…用户还可以再编辑其他的」).
+     *
+     * The platform, not a filename, decides which material this is: its row when the name
+     * carries one, its SHA-256 otherwise - the same two ways 按词裁剪 already asks.
+     */
+    fun swap(request: SwapRequest) {
+        if (ZxAuth.token().isBlank()) return say(t(R.string.swap_signedOut))
+        if (_ui.value.swaps[request.clipId] != null) return say(t(R.string.swap_alreadyRunning))
+        val body = JSONObject()
+        if (request.video > 0) body.put("video", request.video) else body.put("sha", request.sha)
+        body.put("from", request.from).put("to", request.to)
+            .put("char", request.char).put("scene", request.scene).put("audio", request.audio)
+        _ui.update { it.copy(swaps = it.swaps + (request.clipId to SwapJob(request))) }
+        viewModelScope.launch {
+            // A refusal comes back as an answer, not as a thrown-away ask: the ledger line
+            // the platform wrote (太短 / 超过一次能换的秒数 / 素材不在平台) is the sentence to show.
+            val answer = runCatching { withContext(Dispatchers.IO) { ZxAuth.post("/swap", body) } }.getOrElse { why ->
+                if (why is CancellationException) throw why
+                JSONObject().put("err", why.message ?: t(R.string.swap_didNotWork))
+            }
+            val job = answer.optLong("job", 0L)
+            if (!answer.optBoolean("started") || job <= 0L) {
+                failSwap(request.clipId, answer.optString("err").ifBlank { t(R.string.swap_notStarted) })
+                return@launch
+            }
+            patchSwap(request.clipId) {
+                it.copy(job = job, status = answer.optString("status", "queued").ifBlank { "queued" }, ahead = answer.optInt("ahead", 0))
+            }
+            watchSwap(request.clipId, job)
+        }
+    }
+
+    /** Ask again every few seconds until the platform says it is done, or gives up. */
+    private fun watchSwap(clipId: String, job: Long) {
+        swapLoops[clipId]?.cancel()
+        val began = System.currentTimeMillis()
+        swapLoops[clipId] = viewModelScope.launch {
+            while (true) {
+                delay(SWAP_POLL_MS)
+                val answer = runCatching { withContext(Dispatchers.IO) { ZxAuth.get("/swap?job=$job") } }.getOrNull()
+                if (answer != null) {
+                    val status = answer.optString("status")
+                    if (status == "done") {
+                        if (answer.optBoolean("ready")) landSwap(clipId, job) else failSwap(clipId, t(R.string.swap_noFile))
+                        return@launch
+                    }
+                    if (status == "failed" || status == "missing") {
+                        failSwap(clipId, answer.optString("err").ifBlank { t(R.string.swap_didNotWork) })
+                        return@launch
+                    }
+                    val done = patchSwap(clipId) {
+                        it.copy(
+                            status = status.ifBlank { it.status },
+                            progress = maxOf(it.progress, answer.optInt("progress", 0)),
+                            ahead = answer.optInt("ahead", 0),
+                            stage = answer.optString("stage").ifBlank { it.stage },
+                        )
+                    }
+                    if (!done) return@launch
+                }
+                if ((System.currentTimeMillis() - began) / 1000.0 > SWAP_MAX_WAIT) {
+                    failSwap(clipId, t(R.string.swap_tooSlow))
+                    return@launch
+                }
+            }
+        }
+    }
+
+    /** The clip's own bytes back from the platform, then the clip pointed at them: one undo step. */
+    private suspend fun landSwap(clipId: String, job: Long) {
+        patchSwap(clipId) { it.copy(status = "pulling", progress = maxOf(it.progress, 95)) } ?: return
+        val file = File(app.mediaDir, "swap-$job.mp4")
+        val bytes = runCatching {
+            withContext(Dispatchers.IO) {
+                ZxAuth.download("/swap/file?job=$job", file) { done, total ->
+                    patchSwap(clipId) { it.copy(fetched = done to total) }
+                }
+            }
+        }.getOrElse { why ->
+            if (why is CancellationException) throw why
+            file.delete()
+            return failSwap(clipId, why.message ?: t(R.string.swap_didNotWork))
+        }
+        if (bytes <= 0L || !file.isFile) {
+            file.delete()
+            return failSwap(clipId, t(R.string.swap_noFile))
+        }
+        if (_ui.value.view?.clip(clipId) == null) {
+            file.delete()
+            dropSwap(clipId)
+            return
+        }
+        edits.withLock {
+            _ui.update { it.copy(busy = true) }
+            try {
+                val view = api.clipsReplace(path, clipId, file.absolutePath)
+                withContext(Dispatchers.IO) { preview?.refresh() }
+                _ui.update { ui ->
+                    ui.copy(
+                        view = view,
+                        selected = ui.selected?.takeIf { view.clip(it) != null },
+                        position = ui.position.coerceAtMost(view.duration),
+                        swaps = ui.swaps - clipId,
+                        swapped = clipId,
+                        message = t(R.string.swap_replaced),
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.w(TAG, "clips.replace failed", error)
+                failSwap(clipId, error.message ?: t(R.string.swap_noFile))
+            } finally {
+                _ui.update { it.copy(busy = false) }
+                saveSoon()
+            }
+        }
+        swapLoops.remove(clipId)
+    }
+
+    /** The top bar's 撤销 is the way back: the clip as it stood before the generated one landed. */
+    fun undoSwap() {
+        _ui.update { it.copy(swapped = null) }
+        undo()
+    }
+
+    fun clearSwapped() = _ui.update { it.copy(swapped = null) }
+
+    /** A job that will not come back: the clip's badge turns red and says why, and stays. */
+    private fun failSwap(clipId: String, reason: String) {
+        swapLoops.remove(clipId)?.cancel()
+        patchSwap(clipId) { it.copy(status = "failed", error = reason, fetched = null) }
+    }
+
+    /** The person let the clip go, or deleted it: its job and its half-written file go with it. */
+    fun dropSwap(clipId: String) {
+        swapLoops.remove(clipId)?.cancel()
+        val job = _ui.value.swaps[clipId]?.job ?: 0
+        _ui.update { it.copy(swaps = it.swaps - clipId) }
+        if (job > 0) File(app.mediaDir, "swap-$job.mp4.part").delete()
+    }
+
+    /** The toolbar's label while a clip is being made: 生成中 42%, or 前面还有 2 个. */
+    fun swapNote(clipId: String): String? {
+        val job = _ui.value.swaps[clipId] ?: return null
+        return when {
+            job.status == "failed" -> t(R.string.swap_failedBadge)
+            job.status == "queued" && job.ahead > 0 -> t(R.string.swap_queued, job.ahead)
+            job.status == "queued" -> t(R.string.swap_queuedOnly)
+            job.status == "pulling" -> t(R.string.swap_pulling)
+            else -> t(R.string.swap_running, job.progress)
+        }
+    }
+
+    /** Change one clip's job, if it is still being followed; false when it is not. */
+    private fun patchSwap(clipId: String, patch: (SwapJob) -> SwapJob): Boolean {
+        val now = _ui.value.swaps[clipId] ?: return false
+        _ui.update { it.copy(swaps = it.swaps + (clipId to patch(now))) }
+        return true
+    }
+
+    /** Jobs whose clip is no longer on the timeline are wrong to keep: their clip is gone. */
+    private fun pruneSwaps(view: ProjectView) {
+        for (clipId in _ui.value.swaps.keys.toList()) {
+            if (view.clip(clipId) == null) dropSwap(clipId)
         }
     }
 
@@ -941,5 +1164,9 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         private const val COVER_SIDE = 160
         /** How long the edits pause before they are written, as on the desktop. */
         private const val SAVE_PAUSE_MS = 1500L
+        /** A generation is minutes long: ask often enough to feel live, rarely enough to be free. */
+        private const val SWAP_POLL_MS = 2500L
+        /** A job that has not answered in half an hour is not coming; say so rather than spin. */
+        private const val SWAP_MAX_WAIT = 1800.0
     }
 }
