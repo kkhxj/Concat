@@ -487,25 +487,35 @@ fun WordTrimSheet(trim: WordTrimViewModel, model: EditorViewModel, view: Project
         ) {
             Text(trim.currentWindow(clip), color = Palette.muted, fontSize = 11.sp)
             Text(stringResource(R.string.wordTrim_hint), color = Palette.muted, fontSize = 11.sp)
+            // 「获取台词」常驻在最上面（人令 12-18）：素材可能是本地拍的、链接抓的、别人给的，
+            // ⛔假定每条都已经有词表——没词就得有颗能点的按钮，而不是让人对着空白猜。
+            // 它按当前处境干该干的那件事：没词⇒起一次识别；平台没这条⇒先把文件传上去再起；
+            // 已经有词⇒再读一次（force=false，服务端见有词表直接回 ready，⛔重复烧钱）。
+            val canUpload = file != null && file.isFile
+            val needsUpload = ui.status == "missing" || ui.status == "gone"
+            Button(
+                onClick = { if (needsUpload && canUpload) trim.uploadAndRead(file) else trim.transcribe() },
+                enabled = ui.signedIn && !ui.busy && ui.status != "local" && ui.status != "signedout"
+                    && (!needsUpload || canUpload),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    when {
+                        ui.busy -> stringResource(R.string.wordTrim_fetching)
+                        needsUpload && canUpload -> stringResource(R.string.wordTrim_fetchUpload)
+                        ui.ready -> stringResource(R.string.wordTrim_refetch)
+                        else -> stringResource(R.string.wordTrim_fetch)
+                    },
+                )
+            }
             ui.error?.let { Text(it, color = ConcatColors.warn, fontSize = 12.sp) }
             when (ui.status) {
                 "signedout" -> Text(stringResource(R.string.wordTrim_signedOut), color = ConcatColors.warn, fontSize = 12.sp)
                 "local" -> Text(stringResource(R.string.wordTrim_noFile), color = ConcatColors.warn, fontSize = 12.sp)
                 "silent" -> Text(stringResource(R.string.wordTrim_silent), color = Palette.muted, fontSize = 12.sp)
-                "missing", "gone" -> {
-                    Text(stringResource(R.string.wordTrim_missing), color = Palette.muted, fontSize = 12.sp)
-                    if (file != null && file.isFile) {
-                        Button(onClick = { trim.uploadAndRead(file) }, modifier = Modifier.fillMaxWidth()) {
-                            Text(stringResource(R.string.wordTrim_upload))
-                        }
-                    }
-                }
-                "none" -> Button(onClick = { trim.transcribe() }, modifier = Modifier.fillMaxWidth()) {
-                    Text(stringResource(R.string.wordTrim_pull))
-                }
-                "failed" -> Button(onClick = { trim.transcribe() }, modifier = Modifier.fillMaxWidth()) {
-                    Text(stringResource(R.string.wordTrim_retry))
-                }
+                // 平台没这条：话说清楚，按钮就是上面那颗（⛔这里再放一颗，两颗按钮互相抢）
+                "missing", "gone" -> Text(stringResource(R.string.wordTrim_missing), color = Palette.muted, fontSize = 12.sp)
+                "none" -> Text(stringResource(R.string.wordTrim_noneYet), color = Palette.muted, fontSize = 12.sp)
                 "uploading" -> JobProgress(stringResource(R.string.wordTrim_uploading), fraction(ui.uploaded))
                 "running" -> {
                     JobProgress(stringResource(R.string.wordTrim_working), 0f)
