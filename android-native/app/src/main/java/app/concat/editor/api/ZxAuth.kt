@@ -198,7 +198,7 @@ object ZxAuth {
             val code = link.responseCode
             val body = read(link, code)
             if (code == 401 && path != "/auth/sms/login") drop()
-            if (code !in 200..299) throw IllegalStateException("$code ${body.take(160)}")
+            if (code !in 200..299) throw IllegalStateException(said(code, body))
             return JSONObject(body.ifBlank { "{}" })
         } finally {
             link.disconnect()
@@ -215,7 +215,7 @@ object ZxAuth {
             val text = read(link, code)
             // The login endpoints answer 401 for a wrong code; that is an answer, not a lost session.
             if (code == 401 && path != "/auth/sms/login" && path != "/auth/login") drop()
-            if (code !in 200..299) throw IllegalStateException("$code ${text.take(160)}")
+            if (code !in 200..299) throw IllegalStateException(said(code, text))
             return JSONObject(text.ifBlank { "{}" })
         } finally {
             link.disconnect()
@@ -225,6 +225,18 @@ object ZxAuth {
     private fun read(link: HttpURLConnection, code: Int): String =
         (if (code in 200..299) link.inputStream else link.errorStream)
             ?.bufferedReader()?.use { it.readText() }.orEmpty()
+
+    /** A rejected request carries a sentence meant for the person (rate limit, a phone
+     * number that is not on the allow list yet). Show that sentence; the bare status is
+     * only a fallback for a body that says nothing. Before this the person saw
+     * `403 {"err":"..."}` — raw JSON on a login screen. (12-18) */
+    private fun said(code: Int, body: String): String {
+        val line = runCatching {
+            val o = JSONObject(body.ifBlank { "{}" })
+            o.optString("err").ifBlank { o.optString("error") }
+        }.getOrDefault("")
+        return line.ifBlank { "$code ${body.take(160)}" }
+    }
 
     /** What the server said in its own words, or the bare status when it said nothing. */
     private fun fail(json: JSONObject): String {
