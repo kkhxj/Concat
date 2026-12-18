@@ -4,10 +4,10 @@
 package app.concat.editor.ui.editor
 
 import android.app.Application
-import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import app.concat.editor.R
+import app.concat.editor.api.ZxAuth
 import app.concat.editor.concat
 import app.concat.editor.ui.Palette
 import app.concat.editor.ui.components.ToolPanel
@@ -37,7 +37,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardCapitalization
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -59,9 +58,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 private const val DEFAULT_BASE = "https://runningcomfy.com/zxapi"
-private const val PREFS = "aidub"
-private const val KEY_BASE = "base"
-private const val KEY_TOKEN = "token"
 
 /** A take that has not come in this long is not coming (Bailian answers in seconds). */
 private const val MAX_WAIT_SECONDS = 180.0
@@ -88,10 +84,11 @@ data class AiVoice(
 )
 
 data class AiDubUi(
-    val base: String = DEFAULT_BASE,
+    val base: String = ZxAuth.base,
     val signedIn: Boolean = false,
-    val username: String = "",
-    val password: String = "",
+    /** Who the app is signed in as, already cut down - the session is the app's now,
+     * so this panel only reads it out. */
+    val account: String = "",
     val busy: Boolean = false,
     val system: List<AiVoice> = emptyList(),
     val mine: List<AiVoice> = emptyList(),
@@ -125,15 +122,10 @@ data class AiDubUi(
  * the server recorded for it.
  */
 class AiDubViewModel(application: Application) : AndroidViewModel(application) {
-    private val prefs = application.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-    private val _ui = MutableStateFlow(AiDubUi(signedIn = !token().isBlank()))
+    private val _ui = MutableStateFlow(AiDubUi(signedIn = ZxAuth.token().isNotBlank()))
     val ui: StateFlow<AiDubUi> = _ui
     private var poll: kotlinx.coroutines.Job? = null
     private var player: MediaPlayer? = null
-
-    private fun token(): String = prefs.getString(KEY_TOKEN, "").orEmpty()
-    private fun baseUrl(): String =
-        (prefs.getString(KEY_BASE, DEFAULT_BASE) ?: DEFAULT_BASE).trimEnd('/') + "/api"
 
     /** Everything on the wire is blocking HTTP, and `viewModelScope` runs on the main thread:
      * wrap it or Android throws NetworkOnMainThreadException the first time the sheet is used. */
@@ -149,19 +141,18 @@ class AiDubViewModel(application: Application) : AndroidViewModel(application) {
 
     /** The sheet opened: pick up where the last one left off. */
     fun restore() {
-        val base = prefs.getString(KEY_BASE, DEFAULT_BASE) ?: DEFAULT_BASE
-        val signed = token().isNotBlank()
-        _ui.update { it.copy(base = base, signedIn = signed) }
+        val signed = ZxAuth.token().isNotBlank()
+        _ui.update { it.copy(base = ZxAuth.base, signedIn = signed, account = ZxAuth.account()) }
         if (signed) loadVoices()
     }
 
+    /** Where the platform answers - a test box, mostly. Stored with the session, so
+     * every part of the app that talks to the platform follows the same place. */
     fun setBase(base: String) {
-        _ui.update { it.copy(base = base) }
-        prefs.edit().putString(KEY_BASE, base.trimEnd('/')).apply()
+        ZxAuth.setBase(base)
+        _ui.update { it.copy(base = ZxAuth.base) }
     }
 
-    fun setUser(name: String) = _ui.update { it.copy(username = name) }
-    fun setPass(pass: String) = _ui.update { it.copy(password = pass) }
     fun setText(text: String) = _ui.update { it.copy(text = text) }
     fun setCloneName(name: String) = _ui.update { it.copy(cloneName = name) }
     fun chooseVoice(id: Long) {
@@ -169,32 +160,13 @@ class AiDubViewModel(application: Application) : AndroidViewModel(application) {
         stop()
     }
 
-    /** The reviewer's own account, same as the web: the token is only kept on this device. */
-    fun signIn() {
-        val now = _ui.value
-        if (now.username.isBlank() || now.password.isBlank() || now.busy) return
-        _ui.update { it.copy(busy = true, error = null) }
-        viewModelScope.launch {
-            try {
-                val body = io { post("/auth/login", JSONObject().put("username", now.username).put("password", now.password)) }
-                val jwt = body.optString("token")
-                if (jwt.isBlank()) throw IllegalStateException(text(R.string.aiDub_badLogin))
-                prefs.edit().putString(KEY_TOKEN, jwt).apply()
-                _ui.update { it.copy(signedIn = true, busy = false, password = "") }
-                loadVoices()
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                _ui.update { it.copy(busy = false, error = handle(error)) }
-            }
-        }
-    }
-
+    /** Signs out of the app, not just of this panel: the login gate takes the screen
+     * back and nothing of the platform is reachable until the person is in again. */
     fun signOut() {
         stop()
-        prefs.edit().remove(KEY_TOKEN).apply()
         poll?.cancel()
         poll = null
+        ZxAuth.signOut()
         _ui.update { AiDubUi(base = it.base) }
     }
 
@@ -471,12 +443,16 @@ class AiDubViewModel(application: Application) : AndroidViewModel(application) {
     // -- the wire --
 
     private fun open(method: String, path: String): HttpURLConnection {
-        val link = URL(if (path.startsWith("http")) path else baseUrl() + path).openConnection() as HttpURLConnection
+        val local = !path.startsWith("http")
+        val link = URL(if (local) ZxAuth.baseUrl() + path else path).openConnection() as HttpURLConnection
         link.requestMethod = method
         link.connectTimeout = 15_000
         link.readTimeout = 120_000
         link.instanceFollowRedirects = true
-        if (!path.startsWith("http")) token().takeIf { it.isNotBlank() }?.let { link.setRequestProperty("Authorization", "Bearer $it") }
+        // The app's one session, and the header the platform was built for: Bearer.
+        // (`zx_token` works now too, but nginx drops header names with an underscore
+        // unless told otherwise, so a proxy misconfiguration would break it silently.)
+        if (local) ZxAuth.token().takeIf { it.isNotBlank() }?.let { link.setRequestProperty("Authorization", "Bearer $it") }
         return link
     }
 
@@ -485,7 +461,7 @@ class AiDubViewModel(application: Application) : AndroidViewModel(application) {
         try {
             val code = link.responseCode
             val body = (if (code in 200..299) link.inputStream else link.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
-            if (code == 401) signedOut()
+            if (code == 401 && !path.startsWith("http")) signedOut()
             if (code !in 200..299) throw IllegalStateException("$code ${body.take(160)}")
             return JSONObject(body)
         } finally {
@@ -501,7 +477,8 @@ class AiDubViewModel(application: Application) : AndroidViewModel(application) {
             link.outputStream.use { it.write(body.toString().toByteArray()) }
             val code = link.responseCode
             val body2 = (if (code in 200..299) link.inputStream else link.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
-            if (code == 401 && path != "/auth/login") signedOut()
+            // This panel signs nobody in any more, so a 401 here is always a lost session.
+            if (code == 401 && !path.startsWith("http")) signedOut()
             if (code !in 200..299) throw IllegalStateException("$code ${body2.take(160)}")
             return JSONObject(body2.ifBlank { "{}" })
         } finally {
@@ -564,7 +541,9 @@ class AiDubViewModel(application: Application) : AndroidViewModel(application) {
         val link = open("GET", path)
         try {
             val code = link.responseCode
-            if (code == 401) signedOut()
+            // A preview hosted somewhere else answers 401 for its own reasons; only the
+            // platform's own 401 means this device's session has gone.
+            if (code == 401 && !path.startsWith("http")) signedOut()
             if (code !in 200..299) {
                 val why = link.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
                 throw IllegalStateException("$code ${why.take(140)}")
@@ -619,9 +598,12 @@ class AiDubViewModel(application: Application) : AndroidViewModel(application) {
         return d.digest().joinToString("") { "%02x".format(it) }
     }
 
+    /** The platform said this session is gone. `ZxAuth` drops the token, which walks
+     * the whole app back to the login screen - the sheet does not keep a session of
+     * its own any more (12-18). */
     private fun signedOut() {
-        prefs.edit().remove(KEY_TOKEN).apply()
-        _ui.update { it.copy(signedIn = false) }
+        ZxAuth.drop()
+        _ui.update { it.copy(signedIn = false, account = "") }
     }
 
 }
@@ -646,37 +628,15 @@ fun AiDubSheet(dub: AiDubViewModel, editor: EditorViewModel, onDismiss: () -> Un
         ) {
             ui.error?.let { Text(it, color = ConcatColors.warn, fontSize = 12.sp) }
 
-            if (!ui.signedIn) {
-                SectionLabel(stringResource(R.string.aiDub_server))
-                OutlinedTextField(
-                    value = ui.base,
-                    onValueChange = dub::setBase,
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    enabled = !ui.busy,
-                )
-                OutlinedTextField(
-                    value = ui.username,
-                    onValueChange = dub::setUser,
-                    modifier = Modifier.fillMaxWidth(),
-                    placeholder = { Text(stringResource(R.string.aiDub_username)) },
-                    singleLine = true,
-                    enabled = !ui.busy,
-                )
-                OutlinedTextField(
-                    value = ui.password,
-                    onValueChange = dub::setPass,
-                    modifier = Modifier.fillMaxWidth(),
-                    placeholder = { Text(stringResource(R.string.aiDub_password)) },
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None),
-                    singleLine = true,
-                    enabled = !ui.busy,
-                )
-                Button(onClick = dub::signIn, enabled = !ui.busy, modifier = Modifier.fillMaxWidth()) {
-                    Text(stringResource(R.string.aiDub_signIn))
-                }
-            } else {
+            // This sheet no longer signs anyone in (12-18): the app has a front door of its
+            // own - a phone number and a code - and a 401 on any request walks the person
+            // back there. What is left here is who is signed in, and the test-box address.
+            Text(
+                stringResource(R.string.login_signedAs, ui.account.ifBlank { "—" }),
+                color = Palette.muted,
+                fontSize = 11.sp,
+            )
+            if (ui.signedIn) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     SectionLabel(stringResource(R.string.aiDub_voice))
                     Spacer(Modifier.weight(1f))
@@ -763,6 +723,18 @@ fun AiDubSheet(dub: AiDubViewModel, editor: EditorViewModel, onDismiss: () -> Un
                     Text(stringResource(R.string.aiDub_import))
                 }
                 Text(stringResource(R.string.aiDub_takesAWhile), color = Palette.muted, fontSize = 11.sp)
+
+                // Where the platform answers. It moved down here with the session: it is
+                // the app's address, not this panel's, and a test box means one change
+                // for every part of the app.
+                SectionLabel(stringResource(R.string.aiDub_server))
+                OutlinedTextField(
+                    value = ui.base,
+                    onValueChange = dub::setBase,
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    enabled = !ui.busy,
+                )
                 OutlinedButton(onClick = dub::signOut, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.aiDub_signOut)) }
             }
             Spacer(Modifier.navigationBarsPadding().padding(bottom = 8.dp))

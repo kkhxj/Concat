@@ -19,11 +19,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import app.concat.editor.api.ZxAuth
 import app.concat.editor.engine.Wakefulness
 import app.concat.editor.ui.EngineFailedScreen
+import app.concat.editor.ui.LoginScreen
 import app.concat.editor.ui.UpdateGate
 import app.concat.editor.ui.UpdateViewModel
 import app.concat.editor.ui.editor.EditorScreen
@@ -44,6 +47,10 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
         super.onCreate(savedInstanceState)
+        // The session is the app's, not a panel's: read the stored token back before
+        // the first frame so a restart inside the server's active window opens straight
+        // onto the projects instead of asking again.
+        ZxAuth.init(application)
         // For a run driven over adb: --es open <project folder> [--es tool captions|speech]
         val opening = intent.getStringExtra("open")
         val openingTool = intent.getStringExtra("tool")
@@ -76,8 +83,15 @@ class MainActivity : ComponentActivity() {
                 var session by rememberSaveable { mutableIntStateOf(0) }
                 var settings by rememberSaveable { mutableStateOf(false) }
                 val path = open
+                val zx by ZxAuth.session.collectAsStateWithLifecycle()
                 Box(Modifier.fillMaxSize()) {
-                    if (path == null && settings) {
+                    // The front door comes first (12-18): the projects, the editor and the
+                    // settings are all behind it, and any request that comes back 401 walks
+                    // the person straight back here with the token dropped. The update
+                    // dialog below stays outside so an upgrade is never gated behind a login.
+                    if (!zx.signedIn) {
+                        LoginScreen()
+                    } else if (path == null && settings) {
                         SettingsScreen(onBack = { settings = false })
                     } else if (path == null) {
                         ProjectsScreen(
