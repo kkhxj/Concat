@@ -291,6 +291,16 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         }
     }
 
+    /**
+     * Material that is already on the phone because the platform fetched it from a
+     * link (12-18): into the bin and onto the end of the picture, the way a picked
+     * clip lands - no picker, no second copy.
+     */
+    fun placeFetched(file: String, label: String) {
+        val at = _ui.value.view?.pictureEnd ?: _ui.value.position
+        placeSound(file, at, label)
+    }
+
     // -- effects, filters, transitions --
 
     /**

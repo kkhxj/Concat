@@ -109,7 +109,7 @@ import kotlinx.coroutines.delay
 private enum class Menu { Root, Audio, Text }
 
 /** A tool's options, open above the toolbar. */
-private enum class Panel { Speed, Volume, Opacity, Fade, Crop, Mask, Animation, TextNew, TextEdit, Effects, Filters, Transitions, Aspect, Background, Captions, Speech, Voiceover, AiDub, Stickers, Cover }
+private enum class Panel { Speed, Volume, Opacity, Fade, Crop, Mask, Animation, TextNew, TextEdit, Effects, Filters, Transitions, Aspect, Background, Captions, Speech, Voiceover, AiDub, Stickers, Cover, MediaChoice, Grab }
 
 /** The panels that belong to the selected clip, closed when it is let go. */
 private val CLIP_PANELS = setOf(Panel.Speed, Panel.Volume, Panel.Opacity, Panel.Fade, Panel.Crop, Panel.Mask, Panel.Animation, Panel.TextEdit, Panel.Effects, Panel.Filters)
@@ -147,6 +147,13 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
     val aiDub: AiDubViewModel = viewModel(
         key = "$path#$session#aidub",
         factory = viewModelFactory { initializer { AiDubViewModel(application) } },
+    )
+    // The platform's link fetcher has a job of its own: closing the sheet must not
+    // lose a clip that is still being fetched, and the person must still see why a
+    // link was refused.
+    val grab: ZxGrabViewModel = viewModel(
+        key = "$path#$session#grab",
+        factory = viewModelFactory { initializer { ZxGrabViewModel(application) } },
     )
     val catalogue: CatalogueViewModel = viewModel(
         key = "catalogue",
@@ -217,6 +224,9 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
         model.replace(uri)
     }
     fun addMedia() = pickVisual.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+    // The 媒体 tool asks which way first (12-18): the phone's own files, or a link the
+    // platform fetches - the web page's two entries, in the order a person expects them.
+    fun askMedia() { panel = Panel.MediaChoice }
 
     val view = ui.view
     // Opened for captions on a project with nothing in it to caption (the
@@ -401,6 +411,12 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                                 Panel.Speech -> SpeechSheet(speech, model, onDismiss = close)
                                 Panel.Voiceover -> VoiceoverSheet(voiceover, model, onDismiss = close)
                                 Panel.AiDub -> AiDubSheet(aiDub, model, onDismiss = close)
+                                Panel.MediaChoice -> MediaChoiceSheet(
+                                    onLocal = { panel = null; addMedia() },
+                                    onLink = { panel = Panel.Grab },
+                                    onClose = close,
+                                )
+                                Panel.Grab -> LinkGrabSheet(grab, model, onDismiss = close)
                                 null -> Unit
                             }
                         }
@@ -421,6 +437,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                                 panel = null
                             },
                             addMedia = ::addMedia,
+                            askMedia = ::askMedia,
                             addOverlay = { pickOverlay.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
                             addAudio = { pickAudio.launch(arrayOf("audio/*")) },
                             replace = { sound ->
@@ -607,6 +624,8 @@ private class ToolActions(
     val setMenu: (Menu) -> Unit,
     val deselect: () -> Unit,
     val addMedia: () -> Unit,
+    /** The 媒体 tool: the choice of where the material comes from, not the picker itself. */
+    val askMedia: () -> Unit,
     val addOverlay: () -> Unit,
     val addAudio: () -> Unit,
     /** A file picked to stand in for the selected clip's: a sound file when true. */
@@ -651,7 +670,7 @@ private fun toolsFor(selected: Clip?, menu: Menu, mainTrackId: String?, panel: P
                     a.selectMain()
                     a.catalogue(Shelf.Effects, true)
                 },
-                Tool(ConcatIcons.Import, stringResource(R.string.common_media), onClick = a.addMedia),
+                Tool(ConcatIcons.Import, stringResource(R.string.common_media), active = panel == Panel.MediaChoice || panel == Panel.Grab, onClick = a.askMedia),
             )
             Menu.Audio -> listOf(
                 Tool(ConcatIcons.ChevronLeft, "") { a.setMenu(Menu.Root) },
