@@ -137,7 +137,6 @@ private class TimelineGlyphs(
     val film: VectorPainter,
     val transition: VectorPainter,
     val sparkle: VectorPainter,
-    val plus: VectorPainter,
     val volume: VectorPainter,
     val volumeOff: VectorPainter,
     val filter: VectorPainter,
@@ -167,7 +166,6 @@ fun Timeline(
     onSelect: (String?) -> Unit,
     onMove: (clipId: String, start: Double, target: LaneTarget) -> Unit,
     onTrim: (clipId: String, edge: String, delta: Double) -> Unit,
-    onAddMedia: () -> Unit,
     onTransition: (nextClipId: String) -> Unit,
     onMuteTrack: (trackId: String, muted: Boolean) -> Unit,
     onCover: () -> Unit,
@@ -195,7 +193,6 @@ fun Timeline(
     val choose by rememberUpdatedState(onSelect)
     val move by rememberUpdatedState(onMove)
     val trim by rememberUpdatedState(onTrim)
-    val addMedia by rememberUpdatedState(onAddMedia)
     val transition by rememberUpdatedState(onTransition)
     val muteTrack by rememberUpdatedState(onMuteTrack)
     val openCover by rememberUpdatedState(onCover)
@@ -217,7 +214,6 @@ fun Timeline(
         film = rememberVectorPainter(ConcatIcons.Film),
         transition = rememberVectorPainter(ConcatIcons.Transition),
         sparkle = rememberVectorPainter(ConcatIcons.Sparkle),
-        plus = rememberVectorPainter(ConcatIcons.Plus),
         volume = rememberVectorPainter(ConcatIcons.Volume),
         volumeOff = rememberVectorPainter(ConcatIcons.VolumeOff),
         filter = rememberVectorPainter(ConcatIcons.Filter),
@@ -353,7 +349,6 @@ fun Timeline(
                         if (outcome == Outcome.Tap) {
                             val tapped = buttonAt(view, layout, down.position, ::xOf, this)
                             when (tapped) {
-                                is TimelineButton.Add -> addMedia()
                                 is TimelineButton.Cut -> transition(tapped.nextClipId)
                                 is TimelineButton.Mute -> muteTrack(tapped.trackId, tapped.mute)
                                 TimelineButton.Cover -> openCover()
@@ -585,7 +580,6 @@ private fun autoScroll(layout: LaneLayout, height: Float, density: androidx.comp
 
 /** A tappable mark on the timeline that is not a clip. */
 private sealed interface TimelineButton {
-    data object Add : TimelineButton
     data object Cover : TimelineButton
     data class Cut(val nextClipId: String) : TimelineButton
     data class Mute(val trackId: String, val mute: Boolean) : TimelineButton
@@ -611,9 +605,6 @@ private fun buttonAt(
         }
     }
     if (at.y < main.top - reach || at.y > main.bottom + reach) return null
-    val end = clips.maxOfOrNull { it.end } ?: 0.0
-    val plusLeft = x(end) + 12.dp.toPx()
-    if (at.x in (plusLeft - reach)..(plusLeft + PLUS.toPx() + reach)) return TimelineButton.Add
     val coverRight = x(0.0) - 12.dp.toPx()
     val coverLeft = coverRight - main.height
     if (at.x in coverLeft..coverRight) return TimelineButton.Cover
@@ -626,7 +617,6 @@ private fun buttonAt(
 }
 
 private val CUT_BUTTON = 22.dp
-private val PLUS = 40.dp
 
 /**
  * How far an edge may go, in signed seconds: never shorter than a frame
@@ -901,7 +891,7 @@ private fun DrawScope.drawSelection(measurer: TextMeasurer, clip: Clip, left: Fl
     }
 }
 
-/** Before the main track, its cover and its sound switch; after it, "+"; on each cut, a transition button. */
+/** Before the main track, its cover and its sound switch; on each cut, a transition button. */
 /** The words the main track draws on the canvas, looked up in composition. */
 private class MainWords(val cover: String, val muted: String, val sound: String, val addMedia: String)
 
@@ -982,18 +972,10 @@ private fun DrawScope.drawMainExtras(
         glyph(glyphs.transition, Offset(cx - g / 2, main.centre - g / 2), g, ConcatColors.onAccent)
     }
 
-    // "+" after the last clip: more media.
-    val end = clips.maxOfOrNull { it.end } ?: 0.0
-    val plusLeft = x(end) + 12.dp.toPx()
-    if (plusLeft < size.width) {
-        val s = PLUS.toPx()
-        drawRoundRect(Color.White, Offset(plusLeft, main.centre - s / 2), Size(s, s), CornerRadius(8.dp.toPx()))
-        val g = 22.dp.toPx()
-        glyph(glyphs.plus, Offset(plusLeft + (s - g) / 2, main.centre - g / 2), g, ConcatColors.page)
-        if (clips.isEmpty()) {
-            val hint = measurer.measure(words.addMedia, TextStyle(color = ConcatColors.fgMuted, fontSize = 13.sp, fontFamily = Inter))
-            val hx = plusLeft + s + 10.dp.toPx()
-            if (hx + hint.size.width <= size.width) drawText(hint, topLeft = Offset(hx, main.centre - hint.size.height / 2f))
-        }
+    // 空片子的提示。加素材那颗"+"改成了钉在屏幕右侧的浮标（12-18）：
+    // 原来它画在"最后一块素材之后"，素材一多就得把时间轴滑到头才点得到——把天天按的按钮做成寻宝。
+    if (clips.isEmpty()) {
+        val hint = measurer.measure(words.addMedia, TextStyle(color = ConcatColors.fgMuted, fontSize = 13.sp, fontFamily = Inter))
+        drawText(hint, topLeft = Offset(x(0.0) + 16.dp.toPx(), main.centre - hint.size.height / 2f))
     }
 }

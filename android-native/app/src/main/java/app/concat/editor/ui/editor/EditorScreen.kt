@@ -109,10 +109,10 @@ import kotlinx.coroutines.delay
 private enum class Menu { Root, Audio, Text }
 
 /** A tool's options, open above the toolbar. */
-private enum class Panel { Speed, Volume, Opacity, Fade, Crop, Mask, Animation, TextNew, TextEdit, Effects, Filters, Transitions, Aspect, Background, Captions, Speech, Voiceover, AiDub, Stickers, Cover, MediaChoice, Grab }
+private enum class Panel { Speed, Volume, Opacity, Fade, Crop, Mask, Animation, TextNew, TextEdit, Effects, Filters, Transitions, Aspect, Background, Captions, Speech, Voiceover, AiDub, Stickers, Cover, MediaChoice, Grab, WordTrim }
 
 /** The panels that belong to the selected clip, closed when it is let go. */
-private val CLIP_PANELS = setOf(Panel.Speed, Panel.Volume, Panel.Opacity, Panel.Fade, Panel.Crop, Panel.Mask, Panel.Animation, Panel.TextEdit, Panel.Effects, Panel.Filters)
+private val CLIP_PANELS = setOf(Panel.Speed, Panel.Volume, Panel.Opacity, Panel.Fade, Panel.Crop, Panel.Mask, Panel.Animation, Panel.TextEdit, Panel.Effects, Panel.Filters, Panel.WordTrim)
 
 /** One tool of the bottom toolbar. */
 private class Tool(val icon: ImageVector, val label: String, val enabled: Boolean = true, val active: Boolean = false, val onClick: () -> Unit)
@@ -154,6 +154,11 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
     val grab: ZxGrabViewModel = viewModel(
         key = "$path#$session#grab",
         factory = viewModelFactory { initializer { ZxGrabViewModel(application) } },
+    )
+    // 按词裁剪的词表是从平台拉来的，一次识别几十秒：抽屉关了也不该把活丢掉（12-18）。
+    val wordTrim: WordTrimViewModel = viewModel(
+        key = "$path#$session#wordtrim",
+        factory = viewModelFactory { initializer { WordTrimViewModel(application) } },
     )
     val catalogue: CatalogueViewModel = viewModel(
         key = "catalogue",
@@ -351,7 +356,6 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                             },
                             onMove = model::move,
                             onTrim = model::trim,
-                            onAddMedia = ::addMedia,
                             onTransition = { next ->
                                 model.select(next)
                                 panel = Panel.Transitions
@@ -363,6 +367,19 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                             },
                             cover = coverImage,
                         )
+                    }
+                    // 加素材的浮标：钉在屏幕右边，⛔跟着时间轴滑走（人和剪映的心智都是"随时能加"）。
+                    // 点它和按底部的「媒体」是同一件事：先问本地还是网上链接。
+                    if (panel == null && view != null) {
+                        val tip = stringResource(R.string.phoneTimeline_addMedia)
+                        Box(
+                            Modifier.align(Alignment.CenterEnd).padding(end = 12.dp).size(46.dp)
+                                .clip(CircleShape).background(ConcatColors.accent)
+                                .clickable(onClickLabel = tip, onClick = { askMedia() }),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            ConcatIcon(ConcatIcons.Plus, tint = ConcatColors.onAccent, size = 24.dp, label = tip)
+                        }
                     }
                     PanelSlot(visible = panel != null, modifier = Modifier.align(Alignment.BottomCenter)) {
                         Box(Modifier.fillMaxWidth().heightIn(max = room)) {
@@ -417,6 +434,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                                     onClose = close,
                                 )
                                 Panel.Grab -> LinkGrabSheet(grab, model, onDismiss = close)
+                                Panel.WordTrim -> selected?.let { clip -> view?.let { v -> WordTrimSheet(wordTrim, model, v, clip, onDismiss = close) } }
                                 null -> Unit
                             }
                         }
@@ -649,6 +667,8 @@ private fun toolsFor(selected: Clip?, menu: Menu, mainTrackId: String?, panel: P
     if (selected == null) {
         return when (menu) {
             Menu.Root -> listOf(
+                // 加素材排在第一个：一条片子从头到尾都要按它，⛔让人横着滑到底去找
+                Tool(ConcatIcons.Import, stringResource(R.string.common_media), active = panel == Panel.MediaChoice || panel == Panel.Grab, onClick = a.askMedia),
                 Tool(ConcatIcons.Razor, stringResource(R.string.titleBar_edit), onClick = a.selectMain),
                 Tool(ConcatIcons.Music, stringResource(R.string.common_audio)) { a.setMenu(Menu.Audio) },
                 Tool(ConcatIcons.TextMark, stringResource(R.string.common_text)) { a.setMenu(Menu.Text) },
@@ -670,7 +690,6 @@ private fun toolsFor(selected: Clip?, menu: Menu, mainTrackId: String?, panel: P
                     a.selectMain()
                     a.catalogue(Shelf.Effects, true)
                 },
-                Tool(ConcatIcons.Import, stringResource(R.string.common_media), active = panel == Panel.MediaChoice || panel == Panel.Grab, onClick = a.askMedia),
             )
             Menu.Audio -> listOf(
                 Tool(ConcatIcons.ChevronLeft, "") { a.setMenu(Menu.Root) },
@@ -705,6 +724,8 @@ private fun toolsFor(selected: Clip?, menu: Menu, mainTrackId: String?, panel: P
         add(back)
         if (selected.kind == ClipKind.Text) add(Tool(ConcatIcons.TextMark, stringResource(R.string.titleBar_edit), active = panel == Panel.TextEdit, onClick = open(Panel.TextEdit)))
         add(Tool(ConcatIcons.Split, stringResource(R.string.phoneEditor_split), onClick = a.split))
+        // 圈词粗裁（12-18）：拖两端是精修，认词是"我要中间那句"
+        if (sound) add(Tool(ConcatIcons.TrimFollow, stringResource(R.string.wordTrim_title), active = panel == Panel.WordTrim, onClick = open(Panel.WordTrim)))
         if (selected.kind != ClipKind.Text) add(Tool(ConcatIcons.SpeedConstant, stringResource(R.string.common_speed), active = panel == Panel.Speed, onClick = open(Panel.Speed)))
         if (sound) add(Tool(ConcatIcons.Volume, stringResource(R.string.phoneCommon_volume), active = panel == Panel.Volume, onClick = open(Panel.Volume)))
         if (sound) add(Tool(ConcatIcons.Curves, stringResource(R.string.motion_fade), active = panel == Panel.Fade, onClick = open(Panel.Fade)))

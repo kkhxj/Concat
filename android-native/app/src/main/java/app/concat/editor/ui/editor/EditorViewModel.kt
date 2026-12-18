@@ -45,6 +45,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import org.json.JSONObject
 
 data class EditorUi(
@@ -277,6 +278,42 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     /** One end of a clip dragged by [delta] seconds: `trimClip`, the lane left as it is. */
     fun trim(clipId: String, edge: String, delta: Double) {
         change(t(R.string.phoneEditor_trim)) { apply(Commands.trimClip(clipId, edge, delta, ripple = false)) }
+    }
+
+    /**
+     * The clip's source window moved to [from]..[to], seconds along the file it reads:
+     * what 按词裁剪 lands when a person taps whole words instead of dragging an edge.
+     * Both ends are computed from where the clip stands now, so a head cut, a tail cut
+     * and a middle cut are the same call. One undo step; the engine clamps a window that
+     * runs past the file or onto a neighbour, so a rough pick can never corrupt a clip.
+     */
+    fun trimWindow(clipId: String, from: Double, to: Double) {
+        val view = _ui.value.view ?: return
+        val clip = view.clip(clipId) ?: return
+        val rate = clip.speed.coerceAtLeast(1e-6)
+        // 前一块素材占着的地方，内核不会让刀口走过去（trim 里 clamp 到邻居的 end）。
+        // 这里先把"能走多远"算出来再落刀：⛔让内核悄悄夹掉一头、尾巴还按没夹住的那次算长度，
+        // 那样裁出来的窗口比人圈的宽，人就得多调一轮。
+        val floor = view.clips
+            .filter { it.id != clipId && it.trackId == clip.trackId && it.end <= clip.start + 1e-6 }
+            .maxOfOrNull { it.end } ?: 0.0
+        val head = ((from - clip.sourceStart) * rate)             // timeline seconds the head eats
+            .coerceAtLeast(floor - clip.start)
+            .coerceAtMost(clip.duration - MIN_WINDOW)
+        val kept = clip.sourceStart + head / rate                 // 这一刀真落下去后，窗口从哪秒开始
+        val want = (to - kept).coerceAtLeast(MIN_WINDOW / rate) * rate
+        val tail = want - (clip.duration - head)
+        if (abs(head) < 1e-4 && abs(tail) < 1e-4) return
+        change(t(R.string.wordTrim_apply)) {
+            apply(
+                Commands.batch(
+                    listOf(
+                        Commands.trimClip(clipId, "start", head, ripple = false),
+                        Commands.trimClip(clipId, "end", tail, ripple = false),
+                    ),
+                ),
+            )
+        }
     }
 
     /** A sound file (read aloud, recorded) into the bin and onto the timeline at [at]. */
@@ -893,6 +930,8 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
 
     companion object {
         private const val TAG = "concat-editor"
+        /** A window shorter than this is a slip of the finger, not a cut (a word is ~0.2 s). */
+        private const val MIN_WINDOW = 0.05
         /** Vulkan, falling back to OpenGL ES inside the engine. */
         private const val MODE = "vulkan"
         /** The projects screen's card for a project: its frame and its facts, in its folder. */
