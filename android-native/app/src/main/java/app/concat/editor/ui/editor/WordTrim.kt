@@ -655,10 +655,11 @@ fun WordTrimSheet(trim: WordTrimViewModel, model: EditorViewModel, view: Project
                 }
             }
             if (ui.ready) {
-                // 哪些词点不动：这块素材现在只读文件的一段，圈到窗口外＝圈不到（人令 12-19：⛔悄悄把窗口撑大，
-                // 那会顶到时间轴上前面那块。要给整条，就明说一句，让人自己点「还原整条」）。
+                // 抽屉里是**全量**（12-19 人令「裁剪只影响时间轴展示的，抽屉里就该是全量」）：
+                // 词表是整条素材的，每个词都点得动。之前裁过的那段也在里面，圈了它＝提交时把那段读回来
+                // 再剪（cutKeep 先把窗口还原，和剪口塞进同一个 batch，所以还是一次撤销）。
                 val win = trim.windowOf(clip)
-                val outside = ui.chips.count { it.to <= win.first || it.from >= win.second }
+                val cropped = win.first > 0.05 || win.second < ui.length - 0.05
                 SectionLabel(stringResource(R.string.wordTrim_words, ui.chips.size))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     val low = ui.first?.let { f -> ui.last?.let { l -> minOf(f.index, l.index) } }
@@ -666,14 +667,12 @@ fun WordTrimSheet(trim: WordTrimViewModel, model: EditorViewModel, view: Project
                     for (chip in ui.chips) {
                         val edge = chip.index == ui.first?.index || chip.index == ui.last?.index
                         val inside = low != null && high != null && chip.index in low..high
-                        val dead = chip.to <= win.first || chip.from >= win.second
                         val done = !edge && !inside && ui.rows.any { row -> chip.index in row.first..row.last }
                         Box(
                             Modifier
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(
                                     when {
-                                        dead -> ConcatColors.well
                                         edge -> ConcatColors.accent
                                         inside -> ConcatColors.accent.copy(alpha = 0.22f)
                                         done -> ConcatColors.green.copy(alpha = 0.18f)
@@ -683,13 +682,12 @@ fun WordTrimSheet(trim: WordTrimViewModel, model: EditorViewModel, view: Project
                                 .border(
                                     if (edge) 0.dp else 1.dp,
                                     when {
-                                        dead -> ConcatColors.line
                                         inside || done -> ConcatColors.accent
                                         else -> Palette.surface
                                     },
                                     RoundedCornerShape(8.dp),
                                 )
-                                .clickable(enabled = !dead) { trim.tap(chip) }
+                                .clickable { trim.tap(chip) }
                                 .padding(horizontal = 8.dp, vertical = 6.dp),
                         ) {
                             Text(
@@ -697,15 +695,22 @@ fun WordTrimSheet(trim: WordTrimViewModel, model: EditorViewModel, view: Project
                                 fontSize = 13.sp,
                                 color = when {
                                     edge -> ConcatColors.onAccent
-                                    dead -> Palette.text.copy(alpha = 0.35f)
                                     else -> Palette.text
                                 },
                             )
                         }
                     }
                 }
-                if (outside > 0) {
-                    Text(stringResource(R.string.wordTrim_outside, outside), color = ConcatColors.warn, fontSize = 11.5.sp)
+                if (cropped) {
+                    Text(
+                        stringResource(
+                            R.string.wordTrim_wasCut,
+                            "%.2f".format(win.first),
+                            "%.2f".format(win.second),
+                        ),
+                        color = Palette.muted,
+                        fontSize = 11.5.sp,
+                    )
                     OutlinedButton(onClick = { model.restoreWindow(clip.id, ui.length) }, modifier = Modifier.fillMaxWidth()) {
                         Text(stringResource(R.string.wordTrim_restore))
                     }
@@ -775,7 +780,7 @@ fun WordTrimSheet(trim: WordTrimViewModel, model: EditorViewModel, view: Project
                                 // 就一段：走原来那颗「按这个裁」的路，片段在时间轴上的位置一动不动（人令：两个功能互补，⛔二选一）
                                 model.trimWindow(clip.id, rows[0].first, rows[0].second)
                             } else if (rows.size > 1) {
-                                model.cutKeep(clip.id, rows)
+                                model.cutKeep(clip.id, rows, ui.length)
                             }
                             close()
                         },

@@ -1465,6 +1465,7 @@
   "wordTrim.maxRows": "一次最多攒 {0} 段。先点「统一提交」把这 {0} 段切好，再圈下一批。",
   "wordTrim.merged": "和上面第 {0} 段重叠了，已经并成一行。",
   "wordTrim.outside": "有 {0} 个词落在这段素材现在读的范围之外，点不动。",
+  "wordTrim.wasCut": "这条之前裁过（现在只读文件的 {0}–{1} 秒）。窗口外的词照样能圈：提交时会把要读的读回来再剪，仍是一次撤销。",
   "wordTrim.restore": "把这条素材还原成整条",
   "wordTrim.clearRows": "清空列表",
   "wordTrim.cutMany": "按词裁出 {0} 段"

@@ -71,7 +71,11 @@ fun planCut(
     return CutPlan(
         kept = merged,
         gaps = gaps,
-        onLane = gaps.map { (clipStart + (it.first - from0) * speed) to (clipStart + (it.second - from0) * speed) },
+        // 引擎的口径（model/timing.rs:135「Content tick c is source tick src_in + c * speed」）：
+        // 文件的秒 = 时间轴的秒 × 倍速 ⇒ 回到时间轴要**除**，12-19 早先抄成乘，倍速≠1 就错位。
+        onLane = gaps.map {
+            (clipStart + (it.first - from0) / speed) to (clipStart + (it.second - from0) / speed)
+        },
         many = merged.size > 1,
         doingSomething = gaps.isNotEmpty() && merged.isNotEmpty(),
     )

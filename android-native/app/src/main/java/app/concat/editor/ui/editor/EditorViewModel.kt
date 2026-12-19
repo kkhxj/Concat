@@ -342,11 +342,13 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         val floor = view.clips
             .filter { it.id != clipId && it.trackId == clip.trackId && it.end <= clip.start + 1e-6 }
             .maxOfOrNull { it.end } ?: 0.0
-        val head = ((from - clip.sourceStart) * rate)             // timeline seconds the head eats
+        // 文件的秒 ↔ 时间轴的秒：引擎口径是「文件 = 时间轴 × 倍速」（model/timing.rs:135），
+        // 所以文件的差回到时间轴要**除**倍速。倍速=1 时两种写法看不出差别，12-19 就是照乘着写埋了一颗。
+        val head = ((from - clip.sourceStart) / rate)             // timeline seconds the head eats
             .coerceAtLeast(floor - clip.start)
             .coerceAtMost(clip.duration - MIN_WINDOW)
-        val kept = clip.sourceStart + head / rate                 // 这一刀真落下去后，窗口从哪秒开始
-        val want = (to - kept).coerceAtLeast(MIN_WINDOW / rate) * rate
+        val kept = clip.sourceStart + head * rate                 // 这一刀真落下去后，窗口从哪秒开始
+        val want = ((to - kept) / rate).coerceAtLeast(MIN_WINDOW)  // 留在时间轴上该占几秒
         val tail = want - (clip.duration - head)
         if (abs(head) < 1e-4 && abs(tail) < 1e-4) return
         change(t(R.string.wordTrim_apply)) {
@@ -362,20 +364,37 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     }
 
     /**
-     * The clip cut to the [keep] stretches of its own file (12-19): several rows of 按词裁剪
-     * landed at once. [keep] is seconds along the file, in any order; what lies between them is
-     * what goes, so the command is their complement - `cutOut`, one edit, and the lane closes
-     * over it. A row that runs past what the clip reads is held to the clip, ⛔never by widening
-     * the window behind a person's back.
+     * The clip cut to the [keep] stretches of **its whole file** (12-19, 人令「裁剪只影响时间轴
+     * 展示的，抽屉里就该是全量」): several rows of 按词裁剪 landed at once, and a row may well lie
+     * in a part an earlier cut had thrown away - the sheet is the file, not the clip's window.
+     *
+     * So the window is first read back wide enough to hold every row ([fileLength] is the file's
+     * own seconds; the head stops at the clip in front rather than pushing anything), and the
+     * command is the complement of the rows - `cutOut`, one edit, and the lane closes over it.
+     * Both land in **one** batch, so one undo returns the clip to exactly before the submit.
      */
-    fun cutKeep(clipId: String, keep: List<Pair<Double, Double>>) {
+    fun cutKeep(clipId: String, keep: List<Pair<Double, Double>>, fileLength: Double) {
         val view = _ui.value.view ?: return
         val clip = view.clip(clipId) ?: return
-        val plan = planCut(clip.start, clip.sourceStart, clip.duration, clip.speed, keep, minKeep = MIN_WINDOW)
+        if (fileLength <= 0 || keep.isEmpty()) return
+        val rate = clip.speed.coerceAtLeast(1e-6)
+        val floor = view.clips
+            .filter { it.id != clipId && it.trackId == clip.trackId && it.end <= clip.start + 1e-6 }
+            .maxOfOrNull { it.end } ?: 0.0
+        // 往前能吃多少（时间轴的秒），吃完窗口从文件的哪一秒起、时间轴上落到哪
+        val head = (-clip.sourceStart / rate).coerceAtLeast(floor - clip.start)
+        val from0 = clip.sourceStart + head * rate
+        val endNow = clip.sourceStart + clip.duration * rate
+        val tail = ((fileLength - endNow).coerceAtLeast(0.0)) / rate
+        val plan = planCut(clip.start + head, from0, (fileLength - from0) / rate, rate, keep, minKeep = MIN_WINDOW)
         if (!plan.doingSomething) return
         // 就剩一段（圈的重叠了、或本来就只能拿一段）：走原来那颗「按这个裁」，片段在时间轴上的位置不动
         if (!plan.many) { trimWindow(clipId, plan.kept[0].first, plan.kept[0].second); return }
-        change(t(R.string.wordTrim_cutMany, plan.kept.size)) { apply(Commands.cutOut(listOf(clipId), plan.onLane)) }
+        val ops = ArrayList<JSONObject>()
+        if (abs(head) > 1e-4) ops += Commands.trimClip(clipId, "start", head, ripple = false)
+        if (abs(tail) > 1e-4) ops += Commands.trimClip(clipId, "end", tail, ripple = false)
+        ops += Commands.cutOut(listOf(clipId), plan.onLane)
+        change(t(R.string.wordTrim_cutMany, plan.kept.size)) { apply(Commands.batch(ops)) }
     }
 
     /**
@@ -392,9 +411,9 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         val floor = view.clips
             .filter { it.id != clipId && it.trackId == clip.trackId && it.end <= clip.start + 1e-6 }
             .maxOfOrNull { it.end } ?: 0.0
-        val head = (-clip.sourceStart * rate).coerceAtLeast(floor - clip.start)
+        val head = (-clip.sourceStart / rate).coerceAtLeast(floor - clip.start)
         val end = clip.sourceStart + clip.duration * rate
-        val tail = ((fileLength - end).coerceAtLeast(0.0)) * rate
+        val tail = ((fileLength - end).coerceAtLeast(0.0)) / rate
         if (abs(head) < 1e-4 && abs(tail) < 1e-4) return
         change(t(R.string.wordTrim_restore)) {
             apply(

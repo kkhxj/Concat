@@ -1465,6 +1465,7 @@
   "wordTrim.maxRows": "Up to {0} segments at a time - cut these first, then pick more.",
   "wordTrim.merged": "It overlaps segment {0}, so the two became one row.",
   "wordTrim.outside": "{0} of these words are outside what this clip reads now - they cannot be tapped.",
+  "wordTrim.wasCut": "This clip was cut before - it now reads {0}s to {1}s of the file. Words outside that are still tappable: submitting reads back what you circled and cuts the rest, in one undo.",
   "wordTrim.restore": "Give this clip back the whole file",
   "wordTrim.clearRows": "Clear the list",
   "wordTrim.cutMany": "Cut {0} segments by words"
