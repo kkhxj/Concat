@@ -1512,5 +1512,7 @@
   "swap.didNotWork": "The platform could not be reached",
   "swap.noFile": "The new clip did not arrive. Try again.",
   "swap.tooSlow": "The platform took too long to answer",
+  "swap.resumeFailed": "The platform has no answer for this clip any more. Tap for details.",
+  "swap.pickedUp": "Picked up %1$d shot(s) you started earlier",
   "swap.signedOut": "Sign in first - the picture is made on the platform."
 }

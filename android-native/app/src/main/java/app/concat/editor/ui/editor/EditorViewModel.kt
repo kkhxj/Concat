@@ -4,6 +4,7 @@
 package app.concat.editor.ui.editor
 
 import android.app.Application
+import android.content.Context
 import androidx.annotation.StringRes
 import app.concat.editor.R
 import android.graphics.Bitmap
@@ -144,6 +145,9 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             try {
                 val view = api.open(path)
                 _ui.update { it.copy(view = view) }
+                // Shots the platform is still running - or finished while the phone was shut -
+                // come back onto their clips. 12-19 人令:「APP重新进入，看不到进度了」.
+                resumeSwaps(view)
                 val made = withContext(Dispatchers.IO) { api.engine.preview(path).also { it.refresh() } }
                 preview = made
                 pending?.let { (surface, width, height) -> made.attachSurface(surface, width, height, MODE) }
@@ -638,13 +642,36 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
      */
     fun swap(request: SwapRequest) {
         if (ZxAuth.token().isBlank()) return say(t(R.string.swap_signedOut))
+        // The badge says the clip is busy, so it must be the truth: the platform still has that
+        // shot on its pool, and starting a second one for the same clip is how a clip ends up
+        // with two answers (12-19 resumeSwaps put old shots back into this map).
         if (_ui.value.swaps[request.clipId] != null) return say(t(R.string.swap_alreadyRunning))
         val body = JSONObject()
         if (request.video > 0) body.put("video", request.video) else body.put("sha", request.sha)
         body.put("from", request.from).put("to", request.to)
             .put("char", request.char).put("scene", request.scene).put("audio", request.audio)
+            .put("clip", request.clipId)          // 台账记下是哪一格：重开接得回来（12-19）
         _ui.update { it.copy(swaps = it.swaps + (request.clipId to SwapJob(request))) }
         viewModelScope.launch {
+            // The badge just claimed this clip is busy, so it has to stay the truth: a shot the
+            // platform still holds for this clip - one the phone never picked back up - belongs
+            // to it, and the answer here is to follow that shot, not to pay for a second one.
+            // A shot the person dismissed by hand is different: they asked again, so they mean it.
+            val view = _ui.value.view
+            if (view != null) {
+                val row = (runCatching {
+                    withContext(Dispatchers.IO) { ZxAuth.get("/swap/mine") }.optJSONArray("jobs")
+                }.getOrNull()?.let { rows ->
+                    (0 until rows.length()).asSequence().mapNotNull { rows.optJSONObject(it) }.firstOrNull {
+                        it.optString("clip") == request.clipId && it.optString("status") in ONGOING &&
+                            !seenSwap(it.optLong("job", 0L), "gone")
+                    }
+                })
+                if (row != null) {
+                    followSwap(row, view)
+                    return@launch
+                }
+            }
             // A refusal comes back as an answer, not as a thrown-away ask: the ledger line
             // the platform wrote (太短 / 超过一次能换的秒数 / 素材不在平台) is the sentence to show.
             val answer = runCatching { withContext(Dispatchers.IO) { ZxAuth.post("/swap", body) } }.getOrElse { why ->
@@ -662,6 +689,95 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             watchSwap(request.clipId, job)
         }
     }
+
+    /**
+     * The phone was closed and the project opened again: the shot did not stop, and one that
+     * finished while away still has its bytes on the platform. (12-19 人令:「APP重新进入，
+     * 看不到进度了」— the map above only lived in that one process, so progress vanished with it.)
+     *
+     * The ledger is the truth, so the phone asks it: `/swap/mine` answers with each of this
+     * account's recent shots plus the clip they belong to. Two facts stay the phone's own —
+     * that a result already went onto its clip, and that the person dismissed that shot by
+     * hand - and those are the only things worth writing down here.
+     */
+    fun resumeSwaps(view: ProjectView) {
+        if (ZxAuth.token().isBlank()) return
+        viewModelScope.launch {
+            val rows = runCatching {
+                withContext(Dispatchers.IO) { ZxAuth.get("/swap/mine") }.optJSONArray("jobs")
+            }.getOrNull() ?: return@launch
+            var picked = 0
+            for (i in 0 until rows.length()) {
+                val row = rows.optJSONObject(i) ?: continue
+                if (followSwap(row, view)) picked++
+            }
+            if (picked > 0) say(t(R.string.swap_pickedUp, picked))
+        }
+    }
+
+    /**
+     * One ledger row back onto the clip it belongs to: keep watching it, land what it made, or
+     * show that it died. False when the row is not the phone's to pick up - no clip on it, a clip
+     * that is gone, a shot the person dismissed, a result that already went on the clip.
+     */
+    private suspend fun followSwap(row: JSONObject, view: ProjectView): Boolean {
+        val clipId = row.optString("clip")
+        val job = row.optLong("job", 0L)
+        if (clipId.isBlank() || job <= 0L || view.clip(clipId) == null) return false
+        if (_ui.value.swaps.containsKey(clipId) || seenSwap(job, "gone")) return false
+        val status = row.optString("status", "queued")
+        // The pick itself comes back from the ledger too, so a shot that died while the phone was
+        // away can be run again without the person choosing the person and the room a second time.
+        val request = SwapRequest(
+            clipId = clipId,
+            video = row.optLong("video", 0L),
+            from = row.optDouble("from", 0.0),
+            to = row.optDouble("to", 0.0),
+            char = row.optLong("char", 0L),
+            scene = row.optLong("scene", 0L),
+            audio = row.optString("audio", "orig").ifBlank { "orig" },
+        )
+        return when {
+            status == "done" -> {
+                // Already on that clip? The clip's own file says it (the platform's bytes went
+                // under swap-<job>.mp4), and the phone remembers landing it. Either is enough.
+                val onClip = view.clip(clipId)?.let { clip ->
+                    view.media.firstOrNull { it.id == clip.mediaId }?.path?.endsWith("swap-$job.mp4") == true
+                } == true
+                if (seenSwap(job, "landed") || onClip) return false
+                // It finished while the phone was shut: bring it back and put it in place, which
+                // is what the person asked for before they left.
+                _ui.update { it.copy(swaps = it.swaps + (clipId to
+                        SwapJob(request, job, "running", maxOf(row.optInt("progress", 0), 95)))) }
+                landSwap(clipId, job)
+                true
+            }
+            status == "failed" -> {
+                _ui.update { it.copy(swaps = it.swaps + (clipId to
+                        SwapJob(request, job, "failed", error = row.optString("err")
+                            .ifBlank { t(R.string.swap_resumeFailed) }))) }
+                true
+            }
+            else -> {
+                _ui.update { it.copy(swaps = it.swaps + (clipId to SwapJob(
+                    request, job, status, row.optInt("progress", 0),
+                    ahead = row.optInt("ahead", 0), stage = row.optString("stage"),
+                ))) }
+                watchSwap(clipId, job)
+                true
+            }
+        }
+    }
+
+    /** The two things the platform cannot know: this phone landed it, or this person dropped it. */
+    private val swapPrefs: android.content.SharedPreferences by lazy {
+        getApplication<Application>().getSharedPreferences("swap", Context.MODE_PRIVATE)
+    }
+
+    private fun seenSwap(job: Long, what: String) = swapPrefs.getBoolean("$what-$job", false)
+
+    private fun markSwap(job: Long, what: String) =
+        swapPrefs.edit().putBoolean("$what-$job", true).apply()
 
     /** Ask again every few seconds until the platform says it is done, or gives up. */
     private fun watchSwap(clipId: String, job: Long) {
@@ -703,6 +819,12 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     private suspend fun landSwap(clipId: String, job: Long) {
         patchSwap(clipId) { it.copy(status = "pulling", progress = maxOf(it.progress, 95)) } ?: return
         val file = File(app.mediaDir, "swap-$job.mp4")
+        // Bytes the phone already got (a download that was cut off by closing the app) are the
+        // shot's own: put them on the clip, ⛔fetching the same file a second time.
+        if (file.isFile && file.length() > 0L) {
+            finishSwap(clipId, job, file)
+            return
+        }
         val bytes = runCatching {
             withContext(Dispatchers.IO) {
                 ZxAuth.download("/swap/file?job=$job", file) { done, total ->
@@ -718,6 +840,11 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             file.delete()
             return failSwap(clipId, t(R.string.swap_noFile))
         }
+        finishSwap(clipId, job, file)
+    }
+
+    /** Point that clip at those bytes: one undo step, and the phone remembers it landed here. */
+    private suspend fun finishSwap(clipId: String, job: Long, file: File) {
         if (_ui.value.view?.clip(clipId) == null) {
             file.delete()
             dropSwap(clipId)
@@ -738,6 +865,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                         message = t(R.string.swap_replaced),
                     )
                 }
+                markSwap(job, "landed")
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -770,7 +898,12 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         swapLoops.remove(clipId)?.cancel()
         val job = _ui.value.swaps[clipId]?.job ?: 0
         _ui.update { it.copy(swaps = it.swaps - clipId) }
-        if (job > 0) File(app.mediaDir, "swap-$job.mp4.part").delete()
+        if (job > 0) {
+            // The person let this one go: it must not walk back in the next time the project
+            // opens (the ledger does not know they dismissed it).
+            markSwap(job, "gone")
+            File(app.mediaDir, "swap-$job.mp4.part").delete()
+        }
     }
 
     /** The toolbar's label while a clip is being made: 生成中 42%, or 前面还有 2 个. */
@@ -1252,5 +1385,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         private const val SWAP_POLL_MS = 2500L
         /** A job that has not answered in half an hour is not coming; say so rather than spin. */
         private const val SWAP_MAX_WAIT = 1800.0
+        /** What the platform calls a shot that is not over yet (`pulling` is the phone's own word). */
+        private val ONGOING = setOf("queued", "running", "pulling")
     }
 }

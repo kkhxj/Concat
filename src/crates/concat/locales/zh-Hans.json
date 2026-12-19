@@ -1512,5 +1512,7 @@
   "swap.didNotWork": "连不上平台",
   "swap.noFile": "新的一段没取回来，重试一下",
   "swap.tooSlow": "平台太久没回话",
+  "swap.resumeFailed": "重开时这一枪已经失败了，点开看原因",
+  "swap.pickedUp": "接回了 %1$d 枪之前的进度",
   "swap.signedOut": "先登录——画面是在平台上生成的。"
 }
