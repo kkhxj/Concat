@@ -908,6 +908,10 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         val job = _ui.value.swaps[clipId]?.job ?: return
         swapLoops.remove(clipId)?.cancel()
         swapLoops[clipId] = viewModelScope.launch {
+            // 先让平台把这一格的产物**对齐时长**再贴（12-19 口径：长了切、短了补定格，0 元 CPU，
+            // ⛔重开一枪）。"贴不上"的真因就是产物比那一格短几帧（编辑器顶回 WindowPastSource）；
+            // 新链在起枪时就对齐了，这一步对老枪才真干活，对新枪回 fitted=false（一次白问，不花钱）。
+            runCatching { withContext(Dispatchers.IO) { ZxAuth.post("/swap/fit?job=$job", JSONObject()) } }
             val answer = runCatching { withContext(Dispatchers.IO) { ZxAuth.get("/swap?job=$job") } }.getOrNull()
             if (answer == null) return@launch failLand(clipId, t(R.string.swap_didNotWork))
             when (answer.optString("status")) {
