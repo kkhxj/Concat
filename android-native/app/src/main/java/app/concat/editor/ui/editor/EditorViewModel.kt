@@ -16,6 +16,7 @@ import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.concat.editor.api.AppliedEffect
+import app.concat.editor.api.Clip
 import app.concat.editor.api.ClipBounds
 import app.concat.editor.api.ClipKind
 import app.concat.editor.api.Commands
@@ -332,6 +333,18 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
      * and a middle cut are the same call. One undo step; the engine clamps a window that
      * runs past the file or onto a neighbour, so a rough pick can never corrupt a clip.
      */
+    /**
+     * How far the clip's tail may stretch along the lane before the clip behind it (same lane,
+     * `ripple = false`): the engine clamps `trimClip` to `next.start - end` itself, so a plan
+     * measured without this ceiling describes a window the clip can never have.
+     */
+    private fun laneCeiling(view: ProjectView, clip: Clip): Double {
+        val next = view.clips
+            .filter { it.id != clip.id && it.trackId == clip.trackId && it.start >= clip.end - 1e-6 }
+            .minOfOrNull { it.start }
+        return (next ?: Double.MAX_VALUE) - clip.end
+    }
+
     fun trimWindow(clipId: String, from: Double, to: Double) {
         val view = _ui.value.view ?: return
         val clip = view.clip(clipId) ?: return
@@ -349,7 +362,9 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             .coerceAtMost(clip.duration - MIN_WINDOW)
         val kept = clip.sourceStart + head * rate                 // 这一刀真落下去后，窗口从哪秒开始
         val want = ((to - kept) / rate).coerceAtLeast(MIN_WINDOW)  // 留在时间轴上该占几秒
-        val tail = want - (clip.duration - head)
+        // 尾那头同样有位邻居（Edge::Tail 在 !ripple 时夹到 next.start）：⛔送一个内核一定会夹掉的数，
+        // 多段裁剪要靠它算出「真能读到文件的哪一秒」，夹晚了就等于把圈到的词悄悄剪错位置。
+        val tail = minOf(want - (clip.duration - head), laneCeiling(view, clip))
         if (abs(head) < 1e-4 && abs(tail) < 1e-4) return
         change(t(R.string.wordTrim_apply)) {
             apply(
@@ -385,8 +400,11 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         val head = (-clip.sourceStart / rate).coerceAtLeast(floor - clip.start)
         val from0 = clip.sourceStart + head * rate
         val endNow = clip.sourceStart + clip.duration * rate
-        val tail = ((fileLength - endNow).coerceAtLeast(0.0)) / rate
-        val plan = planCut(clip.start + head, from0, (fileLength - from0) / rate, rate, keep, minKeep = MIN_WINDOW)
+        val tail = minOf(((fileLength - endNow).coerceAtLeast(0.0)) / rate, laneCeiling(view, clip))
+        // 计划按**真能读到的**那段文件算：后面压着素材时窗口到不了 fileLength，
+        // 圈在它外面的词得当场丢掉（planCut 自己夹），⛔报一个剪不出来的位置。
+        val reach = endNow + tail * rate
+        val plan = planCut(clip.start + head, from0, (reach - from0) / rate, rate, keep, minKeep = MIN_WINDOW)
         if (!plan.doingSomething) return
         // 就剩一段（圈的重叠了、或本来就只能拿一段）：走原来那颗「按这个裁」，片段在时间轴上的位置不动
         if (!plan.many) { trimWindow(clipId, plan.kept[0].first, plan.kept[0].second); return }
@@ -413,7 +431,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             .maxOfOrNull { it.end } ?: 0.0
         val head = (-clip.sourceStart / rate).coerceAtLeast(floor - clip.start)
         val end = clip.sourceStart + clip.duration * rate
-        val tail = ((fileLength - end).coerceAtLeast(0.0)) / rate
+        val tail = minOf(((fileLength - end).coerceAtLeast(0.0)) / rate, laneCeiling(view, clip))
         if (abs(head) < 1e-4 && abs(tail) < 1e-4) return
         change(t(R.string.wordTrim_restore)) {
             apply(
