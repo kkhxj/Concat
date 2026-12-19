@@ -17,6 +17,7 @@ import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.concat.editor.api.AppliedEffect
+import app.concat.editor.api.ApiException
 import app.concat.editor.api.Clip
 import app.concat.editor.api.ClipBounds
 import app.concat.editor.api.ClipKind
@@ -75,7 +76,16 @@ data class SwapJob(
     val request: SwapRequest,
     /** The platform's ledger row; 0 while the ask has not been accepted. */
     val job: Long = 0,
-    /** `queued` / `running` / `pulling` (the bytes are on the wire) / `done` / `failed`. */
+    /**
+     * `queued` / `running` / `pulling` (the bytes are on the wire) / `done` /
+     * `failed` (the shot never happened) / `landfailed` (**the shot happened and
+     * cost money** - only the last step, putting it on the clip, did not).
+     *
+     * Those two failures are different sentences and different buttons: one means
+     * run it again and pay again, the other means put it on again for nothing.
+     * Blurring them is what made 12-20 夜那一格 read 「没生成成」 over a finished,
+     * paid-for, sitting-in-the-library shot.
+     */
     val status: String = "queued",
     val progress: Int = 0,
     val ahead: Int = 0,
@@ -84,6 +94,11 @@ data class SwapJob(
     val error: String? = null,
     /** How much of the result has landed, in bytes (done and total). */
     val fetched: Pair<Long, Long>? = null,
+    /** What the platform holds for this shot. The phone's own copy counts as that
+     *  shot's bytes only while both agree - a half-written or superseded file is
+     *  otherwise retried forever against the same refusal (12-20 夜). */
+    val wantBytes: Long = 0,
+    val wantSha8: String = "",
 )
 
 data class EditorUi(
@@ -746,9 +761,11 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                 } == true
                 if (seenSwap(job, "landed") || onClip) return false
                 // It finished while the phone was shut: bring it back and put it in place, which
-                // is what the person asked for before they left.
+                // is what the person asked for before they left. The ledger's own bytes/sha ride
+                // along, so a stale copy on the phone is fetched again instead of refused again.
                 _ui.update { it.copy(swaps = it.swaps + (clipId to
-                        SwapJob(request, job, "running", maxOf(row.optInt("progress", 0), 95)))) }
+                        SwapJob(request, job, "running", maxOf(row.optInt("progress", 0), 95),
+                            wantBytes = row.optLong("bytes", 0L), wantSha8 = row.optString("sha8")))) }
                 landSwap(clipId, job)
                 true
             }
@@ -790,7 +807,17 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                 if (answer != null) {
                     val status = answer.optString("status")
                     if (status == "done") {
-                        if (answer.optBoolean("ready")) landSwap(clipId, job) else failSwap(clipId, t(R.string.swap_noFile))
+                        // `ready` is the platform saying the bytes are where it says they are,
+                        // with their size and sha - the phone keeps both so the copy it already
+                        // has is checked instead of trusted.
+                        if (answer.optBoolean("ready")) {
+                            patchSwap(clipId) {
+                                it.copy(wantBytes = answer.optLong("bytes", 0L), wantSha8 = answer.optString("sha8"))
+                            }
+                            landSwap(clipId, job)
+                        } else {
+                            failSwap(clipId, t(R.string.swap_noFile))
+                        }
                         return@launch
                     }
                     if (status == "failed" || status == "missing") {
@@ -819,11 +846,19 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     private suspend fun landSwap(clipId: String, job: Long) {
         patchSwap(clipId) { it.copy(status = "pulling", progress = maxOf(it.progress, 95)) } ?: return
         val file = File(app.mediaDir, "swap-$job.mp4")
+        val shot = _ui.value.swaps[clipId]
         // Bytes the phone already got (a download that was cut off by closing the app) are the
-        // shot's own: put them on the clip, ⛔fetching the same file a second time.
-        if (file.isFile && file.length() > 0L) {
+        // shot's own: put them on the clip, ⛔fetching the same file a second time - **while they
+        // are that shot's bytes**. The platform's size and sha are what say so: a copy left over
+        // from before the platform re-cut the shot is otherwise put on the clip, refused, and
+        // retried from that same stale file forever (12-20 夜 `tasks 652`).
+        if (file.isFile && file.length() > 0L && (shot == null || matchesPlatform(shot, file))) {
             finishSwap(clipId, job, file)
             return
+        }
+        if (file.isFile) {
+            say(t(R.string.swap_landStale))
+            file.delete()
         }
         val bytes = runCatching {
             withContext(Dispatchers.IO) {
@@ -834,13 +869,71 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         }.getOrElse { why ->
             if (why is CancellationException) throw why
             file.delete()
-            return failSwap(clipId, why.message ?: t(R.string.swap_didNotWork))
+            // The shot is made, paid for and sitting in the library: only the fetch failed.
+            return failLand(clipId, why.message ?: t(R.string.swap_didNotWork))
         }
         if (bytes <= 0L || !file.isFile) {
             file.delete()
-            return failSwap(clipId, t(R.string.swap_noFile))
+            return failLand(clipId, t(R.string.swap_noFile))
         }
         finishSwap(clipId, job, file)
+    }
+
+    /** Is the phone's copy the one the platform holds? Size first (free), then the sha it names. */
+    private suspend fun matchesPlatform(shot: SwapJob, file: File): Boolean = withContext(Dispatchers.IO) {
+        if (shot.wantBytes > 0L && file.length() != shot.wantBytes) return@withContext false
+        val want = shot.wantSha8
+        want.isBlank() || sha8(file).startsWith(want)
+    }
+
+    /** The file's sha256, hex - the platform identifies a piece of material by its content. */
+    private fun sha8(file: File): String = runCatching {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        digest.digest().joinToString("") { "%02x".format(it) }
+    }.getOrDefault("")
+
+    /**
+     * Put it on the clip again. The shot is not run again: the phone asks the platform what it
+     * holds (still there? how many bytes? which sha?), takes it if it must, and lands it.
+     */
+    fun retryLand(clipId: String) {
+        val job = _ui.value.swaps[clipId]?.job ?: return
+        swapLoops.remove(clipId)?.cancel()
+        swapLoops[clipId] = viewModelScope.launch {
+            val answer = runCatching { withContext(Dispatchers.IO) { ZxAuth.get("/swap?job=$job") } }.getOrNull()
+            if (answer == null) return@launch failLand(clipId, t(R.string.swap_didNotWork))
+            when (answer.optString("status")) {
+                "done" -> if (!answer.optBoolean("ready")) {
+                    // The library has lost the bytes: that is a shot that did not happen.
+                    failSwap(clipId, t(R.string.swap_noFile))
+                } else {
+                    patchSwap(clipId) {
+                        it.copy(wantBytes = answer.optLong("bytes", 0L), wantSha8 = answer.optString("sha8"))
+                    }
+                    landSwap(clipId, job)
+                }
+                "failed", "missing" ->
+                    failSwap(clipId, answer.optString("err").ifBlank { t(R.string.swap_didNotWork) })
+                else -> {
+                    patchSwap(clipId) { it.copy(status = "running", progress = answer.optInt("progress", 0)) }
+                    watchSwap(clipId, job)
+                }
+            }
+        }
+    }
+
+    /** The shot exists; only placing it failed. Amber, retryable, and it costs nothing to try. */
+    private fun failLand(clipId: String, reason: String) {
+        swapLoops.remove(clipId)?.cancel()
+        patchSwap(clipId) { it.copy(status = "landfailed", error = reason, fetched = null) }
     }
 
     /** Point that clip at those bytes: one undo step, and the phone remembers it landed here. */
@@ -870,7 +963,9 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                 throw error
             } catch (error: Exception) {
                 Log.w(TAG, "clips.replace failed", error)
-                failSwap(clipId, error.message ?: t(R.string.swap_noFile))
+                // The generated piece is fine and already paid for; the edit refused it. That is
+                // not 「没生成成」 - it is 「好了·没贴上」, with 再贴一次 next to it.
+                failLand(clipId, (error as? ApiException)?.message ?: error.message ?: t(R.string.swap_noFile))
             } finally {
                 _ui.update { it.copy(busy = false) }
                 saveSoon()
@@ -903,6 +998,9 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             // opens (the ledger does not know they dismissed it).
             markSwap(job, "gone")
             File(app.mediaDir, "swap-$job.mp4.part").delete()
+            // Nothing on the timeline points at it any more - a shot that landed left this map
+            // before the person dismissed it - so its bytes go with it instead of squatting.
+            File(app.mediaDir, "swap-$job.mp4").delete()
         }
     }
 
@@ -911,6 +1009,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         val job = _ui.value.swaps[clipId] ?: return null
         return when {
             job.status == "failed" -> t(R.string.swap_failedBadge)
+            job.status == "landfailed" -> t(R.string.swap_landFailBadge)
             job.status == "queued" && job.ahead > 0 -> t(R.string.swap_queued, job.ahead)
             job.status == "queued" -> t(R.string.swap_queuedOnly)
             job.status == "pulling" -> t(R.string.swap_pulling)

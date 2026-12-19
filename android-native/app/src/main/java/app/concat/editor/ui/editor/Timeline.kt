@@ -188,6 +188,7 @@ fun Timeline(
         queuedOnly = stringResource(R.string.swap_queuedOnly),
         pulling = stringResource(R.string.swap_pulling),
         failed = stringResource(R.string.swap_failedBadge),
+        landFailed = stringResource(R.string.swap_landFailBadge),
     )
     val words = MainWords(
         cover = stringResource(R.string.phoneCover_title),
@@ -750,15 +751,25 @@ private fun DrawScope.drawClip(
     // thing they need - which clip it is, and how far it got. (A blur would need a second
     // bitmap per frame; a scrim reads the same at lane size and costs nothing.)
     if (swap != null && shots != null) {
-        drawRect(Color.Black.copy(alpha = if (swap.status == "failed") 0.62f else 0.5f), box.topLeft, box.size)
+        val dead = swap.status == "failed"
+        // 片子在平台上是好的、钱已经花了，只是最后没贴上这一格：黄牌、能再贴一次。
+        // ⛔和"这一枪根本没成"共用一个红——那会让人以为白跑了（12-20 夜就是这么被读到的）。
+        val stuck = swap.status == "landfailed"
+        drawRect(Color.Black.copy(alpha = if (dead || stuck) 0.62f else 0.5f), box.topLeft, box.size)
         val said = when (swap.status) {
             "failed" -> shots.failed
+            "landfailed" -> shots.landFailed
             "queued" -> if (swap.ahead > 0) fill(shots.queued, swap.ahead) else shots.queuedOnly
             "pulling" -> shots.pulling
             else -> fill(shots.running, swap.progress)
         }
-        drawBadge(measurer, said, Offset(max(box.left + 4.dp.toPx(), 4.dp.toPx()), box.top + 3.dp.toPx()), if (swap.status == "failed") Color(0xFF8A2222) else Color.Black.copy(alpha = 0.72f))
-        if (swap.status != "failed") {
+        val badge = when {
+            dead -> Color(0xFF8A2222)
+            stuck -> Color(0xFF7A5514)
+            else -> Color.Black.copy(alpha = 0.72f)
+        }
+        drawBadge(measurer, said, Offset(max(box.left + 4.dp.toPx(), 4.dp.toPx()), box.top + 3.dp.toPx()), badge)
+        if (!dead && !stuck) {
             val part = (swap.progress.coerceIn(0, 100) / 100f) * box.width
             drawRect(ConcatColors.accent.copy(alpha = 0.9f), Offset(box.left, box.bottom - 3.dp.toPx()), Size(max(part, 2.dp.toPx()), 3.dp.toPx()))
         }
@@ -926,7 +937,10 @@ private fun DrawScope.drawSelection(measurer: TextMeasurer, clip: Clip, left: Fl
 /** Before the main track, its cover and its sound switch; on each cut, a transition button. */
 /** The words the main track draws on the canvas, looked up in composition. */
 /** What a clip being generated says on itself, in the person's language. */
-private class SwapWords(val running: String, val queued: String, val queuedOnly: String, val pulling: String, val failed: String)
+private class SwapWords(
+    val running: String, val queued: String, val queuedOnly: String, val pulling: String,
+    val failed: String, val landFailed: String,
+)
 
 /** The badge's words with the number in it. The resource is already Android-formatted
  * (`{0}` came out as `%1$s`), so this is the ordinary format, not a replace. */

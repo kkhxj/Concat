@@ -758,15 +758,12 @@ private fun toolsFor(selected: Clip?, menu: Menu, mainTrackId: String?, panel: P
         // 换人换背景（12-19）：排在按词裁剪后面、速度前面（人令 12-18 就是这个位置）。
         // 只吃视频格：一条静图没有可换的房间和动作。跑着的时候按钮本身也报进度。
         if (selected.kind == ClipKind.Video) {
-            val shot = a.swaps[selected.id]
-            val label = when (shot?.status) {
-                "failed" -> stringResource(R.string.swap_failedBadge)
-                "queued" -> stringResource(R.string.swap_queuedOnly)
-                "pulling" -> stringResource(R.string.swap_pulling)
-                null, "done" -> null
-                else -> stringResource(R.string.swap_running, shot.progress)
-            }
-            add(Tool(ConcatIcons.Wand, label ?: stringResource(R.string.swap_title), active = panel == Panel.SwapScene, onClick = open(Panel.SwapScene)))
+            // 名字**永远是「换人换背景」**，状态只做后缀（12-20 夜人令：按钮顶替成"没生成成"，
+            // 人以为这个功能没了）。后缀和片段上的暗罩是同一句话（swapNote）。
+            val note = m.swapNote(selected.id)
+            val name = stringResource(R.string.swap_title)
+            add(Tool(ConcatIcons.Wand, if (note == null) name else "$name · $note",
+                active = panel == Panel.SwapScene, onClick = open(Panel.SwapScene)))
         }
         if (selected.kind != ClipKind.Text) add(Tool(ConcatIcons.SpeedConstant, stringResource(R.string.common_speed), active = panel == Panel.Speed, onClick = open(Panel.Speed)))
         if (sound) add(Tool(ConcatIcons.Volume, stringResource(R.string.phoneCommon_volume), active = panel == Panel.Volume, onClick = open(Panel.Volume)))

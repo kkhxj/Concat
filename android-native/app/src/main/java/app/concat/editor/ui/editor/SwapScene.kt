@@ -462,6 +462,20 @@ fun SwapSceneSheet(vm: SwapSceneViewModel, model: EditorViewModel, view: Project
                                 modifier = Modifier.fillMaxWidth(),
                             ) { Text(stringResource(R.string.swap_retry)) }
                         }
+                        // 钱已经花了、片子在平台上是好的，只是最后一步没贴上这一格。
+                        // 这里⛔"重新生成"：只许补贴（retryLand 先问平台，不再开枪）。
+                        "landfailed" -> {
+                            Text(stringResource(R.string.swap_landFailHint), color = ConcatColors.warn, fontSize = 12.sp)
+                            running.error?.takeIf { it.isNotBlank() }?.let { Text(it, color = Palette.muted, fontSize = 11.sp) }
+                            Button(
+                                onClick = { model.retryLand(clip.id) },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text(stringResource(R.string.swap_retryLand)) }
+                            OutlinedButton(
+                                onClick = { model.dropSwap(clip.id) },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text(stringResource(R.string.swap_landDrop)) }
+                        }
                         "pulling" -> JobProgress(stringResource(R.string.swap_pulling), 0.95f)
                         else -> JobProgress(
                             if (running.status == "queued" && running.ahead > 0) {
