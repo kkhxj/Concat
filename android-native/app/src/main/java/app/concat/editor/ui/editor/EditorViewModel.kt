@@ -361,6 +361,53 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         }
     }
 
+    /**
+     * The clip cut to the [keep] stretches of its own file (12-19): several rows of 按词裁剪
+     * landed at once. [keep] is seconds along the file, in any order; what lies between them is
+     * what goes, so the command is their complement - `cutOut`, one edit, and the lane closes
+     * over it. A row that runs past what the clip reads is held to the clip, ⛔never by widening
+     * the window behind a person's back.
+     */
+    fun cutKeep(clipId: String, keep: List<Pair<Double, Double>>) {
+        val view = _ui.value.view ?: return
+        val clip = view.clip(clipId) ?: return
+        val plan = planCut(clip.start, clip.sourceStart, clip.duration, clip.speed, keep, minKeep = MIN_WINDOW)
+        if (!plan.doingSomething) return
+        // 就剩一段（圈的重叠了、或本来就只能拿一段）：走原来那颗「按这个裁」，片段在时间轴上的位置不动
+        if (!plan.many) { trimWindow(clipId, plan.kept[0].first, plan.kept[0].second); return }
+        change(t(R.string.wordTrim_cutMany, plan.kept.size)) { apply(Commands.cutOut(listOf(clipId), plan.onLane)) }
+    }
+
+    /**
+     * The clip given back the whole file it reads ([fileLength], the platform's seconds):
+     * 按词裁剪 says a picked word lies outside the window and offers this way back. Room is
+     * measured before the cut, the same way [trimWindow] measures it - the head stops at the
+     * clip in front of it rather than pushing anything.
+     */
+    fun restoreWindow(clipId: String, fileLength: Double) {
+        val view = _ui.value.view ?: return
+        val clip = view.clip(clipId) ?: return
+        if (fileLength <= 0) return
+        val rate = clip.speed.coerceAtLeast(1e-6)
+        val floor = view.clips
+            .filter { it.id != clipId && it.trackId == clip.trackId && it.end <= clip.start + 1e-6 }
+            .maxOfOrNull { it.end } ?: 0.0
+        val head = (-clip.sourceStart * rate).coerceAtLeast(floor - clip.start)
+        val end = clip.sourceStart + clip.duration * rate
+        val tail = ((fileLength - end).coerceAtLeast(0.0)) * rate
+        if (abs(head) < 1e-4 && abs(tail) < 1e-4) return
+        change(t(R.string.wordTrim_restore)) {
+            apply(
+                Commands.batch(
+                    listOf(
+                        Commands.trimClip(clipId, "start", head, ripple = false),
+                        Commands.trimClip(clipId, "end", tail, ripple = false),
+                    ),
+                ),
+            )
+        }
+    }
+
     /** A sound file (read aloud, recorded) into the bin and onto the timeline at [at]. */
     fun placeSound(file: String, at: Double, label: String) {
         change(label) {

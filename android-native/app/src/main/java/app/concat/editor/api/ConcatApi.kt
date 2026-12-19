@@ -340,6 +340,18 @@ object Commands {
     fun removeClips(clipIds: List<String>, ripple: Boolean = true) =
         op("removeClips").put("clipIds", ids(clipIds)).put("ripple", ripple)
 
+    /**
+     * `cutOut`: the [spans] (seconds along the timeline, `[from, to]`) taken out of these
+     * clips, and the lane closed over each - concat-doc's `cut_out`, one edit and one undo
+     * step however many spans there are. What a person keeps is its complement: 按词裁剪 lays
+     * its rows through here (12-19). A clip's first piece keeps its id; tied sound follows.
+     */
+    fun cutOut(clipIds: List<String>, spans: List<Pair<Double, Double>>) =
+        op("cutOut").put("clipIds", ids(clipIds)).put(
+            "spans",
+            JSONArray().apply { spans.forEach { put(JSONArray().put(it.first).put(it.second)) } },
+        )
+
     fun setClipSpeed(clipId: String, speed: Double) =
         op("setClipSpeed").put("clipId", clipId).put("speed", speed).put("ripple", true)
 
