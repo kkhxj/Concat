@@ -1532,6 +1532,7 @@
   "swap.landDrop": "不要这一枪",
   "swap.landStale": "手机上那份和平台上的对不上，重新取一次",
   "swap.retry": "重试",
+  "swap.changeRun": "换个条件，重新选一遍再打",
   "swap.replaced": "已替换，顶栏可撤销",
   "swap.swappedChip": "已替换 · 撤销",
   "swap.alreadyRunning": "这一格已经在生成了",

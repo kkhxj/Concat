@@ -620,6 +620,13 @@ fun SwapSceneSheet(vm: SwapSceneViewModel, model: EditorViewModel, view: Project
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                             ) { Text(stringResource(R.string.swap_retry)) }
+                            // 失败态⛔把抽屉锁死（12-20 深夜真错：人挑的配音短了那一格，
+                            // 报错只给「重试＝原样再来」，改不了条件＝死路）。清掉这一枪的台账，
+                            // 下面挑人/挑景/挑音的格子立刻恢复可选，【执行】重新亮——重开一枪。
+                            OutlinedButton(
+                                onClick = { model.dropSwap(clip.id) },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text(stringResource(R.string.swap_changeRun)) }
                         }
                         // 钱已经花了、片子在平台上是好的，只是最后一步没贴上这一格。
                         // 这里⛔"重新生成"：只许补贴（retryLand 先问平台，不再开枪）。

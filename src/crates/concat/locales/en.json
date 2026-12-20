@@ -1532,6 +1532,7 @@
   "swap.landDrop": "Drop this shot",
   "swap.landStale": "The copy on the phone is not the one the platform holds; fetching it again",
   "swap.retry": "Try again",
+  "swap.changeRun": "Change the options and start a new shot",
   "swap.replaced": "Swapped in - the top bar takes it back",
   "swap.swappedChip": "Swapped - Undo",
   "swap.alreadyRunning": "This clip is already being made.",
