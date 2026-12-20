@@ -310,6 +310,7 @@ class SwapSceneViewModel(application: Application) : AndroidViewModel(applicatio
                 val quick = of?.name?.let { Regex("link-(\\d+)-").find(it)?.groupValues?.get(1)?.toLongOrNull() } ?: 0L
                 if (quick > 0L) quick.toString() else of?.let { runCatching { io { sha256(it) } }.getOrDefault("orig") }.orEmpty()
             }
+            model.saveSwapPick(clip.id, char, scene, audio)   // 这一格最后一次挑选，重开抽屉回这里拿
             model.swap(
                 SwapRequest(
                     clipId = clip.id,
@@ -439,9 +440,13 @@ fun SwapSceneSheet(vm: SwapSceneViewModel, model: EditorViewModel, view: Project
         onDismiss()
     }
     val span = vm.window(clip)
-    var char by remember { mutableLongStateOf(0L) }
-    var scene by remember { mutableLongStateOf(0L) }
-    var audio by remember { mutableStateOf("orig") }
+    // 重开抽屉⛔把人上一枪挑好的清零（12-20 真错：795 失败后重开重试，人重新点了沐遥、
+    // 房间忘了点 ⇒ scene=0 走了 L 档，钱花了背景还是原片）。这一格在平台还有枪就按台账回，
+    // 没有就按本机记的「这一格最后一次挑选」回。
+    val lastPick = job?.request?.let { Triple(it.char, it.scene, null) } ?: model.lastSwapPick(clip.id)
+    var char by remember { mutableLongStateOf(lastPick?.first ?: 0L) }
+    var scene by remember { mutableLongStateOf(lastPick?.second ?: 0L) }
+    var audio by remember { mutableStateOf(model.lastSwapPick(clip.id)?.third ?: "orig") }
     var typed by remember { mutableStateOf("") }
     ToolPanel(stringResource(R.string.swap_title), onClose = close, scroll = false, padding = PaddingValues(0.dp)) {
         Column(
@@ -462,7 +467,9 @@ fun SwapSceneSheet(vm: SwapSceneViewModel, model: EditorViewModel, view: Project
                             OutlinedButton(
                                 onClick = {
                                     model.dropSwap(clip.id)
-                                    vm.send(model, view, clip, char, scene, audio)
+                                    // 重试＝原样重开这一枪：按台账原参，⛔按屏幕上此刻的状态
+                                    // （重开抽屉时人可能只补点了其中一个）。
+                                    vm.send(model, view, clip, running.request.char, running.request.scene, running.request.audio)
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                             ) { Text(stringResource(R.string.swap_retry)) }
@@ -569,6 +576,16 @@ fun SwapSceneSheet(vm: SwapSceneViewModel, model: EditorViewModel, view: Project
                     }
                 }
                 val ready = char > 0L || scene > 0L
+                // 执行前把这一枪到底干什么写明白（12-20：scene 掉 0 静默走 L 档，钱花了背景没换）
+                if (ready) Text(
+                    stringResource(when {
+                        char > 0L && scene > 0L -> R.string.swap_willBoth
+                        char > 0L -> R.string.swap_willPersonOnly
+                        else -> R.string.swap_willRoomOnly
+                    }),
+                    color = if (char <= 0L) ConcatColors.warn else Palette.muted,
+                    fontSize = 11.sp,
+                )
                 Button(
                     onClick = { vm.send(model, view, clip, char, scene, audio); close() },
                     enabled = ui.signedIn && ready && !ui.sending && job == null,

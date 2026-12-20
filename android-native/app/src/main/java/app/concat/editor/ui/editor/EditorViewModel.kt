@@ -857,6 +857,18 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     private fun markSwap(job: Long, what: String) =
         swapPrefs.edit().putBoolean("$what-$job", true).apply()
 
+    /**
+     * 每一格最后一次挑的「换谁/换哪间房/用谁的声音」（12-20 人令截图那一幕：上一枪失败后
+     * 重开抽屉，人和房间全退回默认——人重新点了人、房间忘了点，平台就按「只换人」跑了 L 档，
+     * 钱花了、背景还是原片的）。抽屉重开先回这儿找，⛔让人以为挑过的还在。
+     */
+    fun lastSwapPick(clipId: String): Triple<Long, Long, String>? =
+        swapPrefs.getString("pick-$clipId", null)?.split('|')?.takeIf { it.size == 3 }
+            ?.let { Triple(it[0].toLongOrNull() ?: 0L, it[1].toLongOrNull() ?: 0L, it[2]) }
+
+    fun saveSwapPick(clipId: String, char: Long, scene: Long, audio: String) =
+        swapPrefs.edit().putString("pick-$clipId", "$char|$scene|$audio").apply()
+
     /** Ask again every few seconds until the platform says it is done, or gives up. */
     private fun watchSwap(clipId: String, job: Long) {
         swapLoops[clipId]?.cancel()
@@ -914,30 +926,65 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         // from before the platform re-cut the shot is otherwise put on the clip, refused, and
         // retried from that same stale file forever (12-20 夜 `tasks 652`).
         if (file.isFile && file.length() > 0L && (shot == null || matchesPlatform(shot, file))) {
-            finishSwap(clipId, job, file)
-            return
-        }
-        if (file.isFile) {
-            say(t(R.string.swap_landStale))
+            if (finishSwap(clipId, job, file) == null) return
+        } else if (file.isFile) {
             file.delete()
         }
-        val bytes = runCatching {
-            withContext(Dispatchers.IO) {
-                ZxAuth.download("/swap/file?job=$job", file) { done, total ->
-                    patchSwap(clipId) { it.copy(fetched = done to total) }
+        // 0 元的事⛔交给人点按钮（12-20 人令「让用户去点重跑就很扯」）：手机网掐断半截下载
+        // 是常态（那一枪 1.24 MB 只到 1.08 MB），所以**每轮拉三次、每次验 sha/字节**，
+        // 全断了再做一轮 0 元自愈——让平台把这一格重新对齐时长、重报 sha 再拉；
+        // 两轮都不行才落到黄牌（黄牌留给人杀后台/换网这类手机自己断了的情况）。
+        var lastWhy = ""
+        for (round in 1..2) {
+            for (attempt in 1..3) {
+                if (_ui.value.swaps[clipId] == null) return          // 人把这枪撤了，收手
+                val bytes = runCatching {
+                    withContext(Dispatchers.IO) {
+                        ZxAuth.download("/swap/file?job=$job", file) { done, total ->
+                            patchSwap(clipId) { it.copy(fetched = done to total) }
+                        }
+                    }
+                }.getOrElse { why ->
+                    if (why is CancellationException) throw why
+                    file.delete()
+                    lastWhy = why.message ?: t(R.string.swap_didNotWork)
+                    -1L
                 }
+                if (bytes > 0L && file.isFile) {
+                    val now = _ui.value.swaps[clipId] ?: return
+                    if (matchesPlatform(now, file)) {
+                        val why = finishSwap(clipId, job, file)
+                        if (why == null) return
+                        file.delete()                                  // 贴被顶回：对齐后要重下，旧份留着没用
+                        lastWhy = why
+                    } else {
+                        file.delete()
+                        lastWhy = t(R.string.swap_landStale)
+                    }
+                } else if (bytes == 0L) {
+                    file.delete()
+                    lastWhy = t(R.string.swap_noFile)
+                }
+                if (attempt < 3) delay(1500L * attempt)               // 越试间隔越长，给网络喘气
             }
-        }.getOrElse { why ->
-            if (why is CancellationException) throw why
-            file.delete()
-            // The shot is made, paid for and sitting in the library: only the fetch failed.
-            return failLand(clipId, why.message ?: t(R.string.swap_didNotWork))
+            if (round == 1) lastWhy = refitAndRecheck(clipId, job) ?: lastWhy
         }
-        if (bytes <= 0L || !file.isFile) {
-            file.delete()
-            return failLand(clipId, t(R.string.swap_noFile))
+        failLand(clipId, lastWhy.ifBlank { t(R.string.swap_didNotWork) })
+    }
+
+    /** 自愈那一轮：让平台重新对齐这一格的时长（0 元 CPU），把新的 sha/字节拿回来。回人话或 null。 */
+    private suspend fun refitAndRecheck(clipId: String, job: Long): String? {
+        runCatching { withContext(Dispatchers.IO) { ZxAuth.post("/swap/fit?job=$job", JSONObject()) } }
+        val answer = runCatching { withContext(Dispatchers.IO) { ZxAuth.get("/swap?job=$job") } }.getOrNull()
+            ?: return t(R.string.swap_didNotWork)
+        when (answer.optString("status")) {
+            "done" -> if (!answer.optBoolean("ready")) return t(R.string.swap_noFile)
+            "failed", "missing" -> return answer.optString("err").ifBlank { t(R.string.swap_didNotWork) }
         }
-        finishSwap(clipId, job, file)
+        patchSwap(clipId) {
+            it.copy(wantBytes = answer.optLong("bytes", 0L), wantSha8 = answer.optString("sha8"))
+        }
+        return null
     }
 
     /** Is the phone's copy the one the platform holds? Size first (free), then the sha it names. */
@@ -1002,13 +1049,14 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     }
 
     /** Point that clip at those bytes: one undo step, and the phone remembers it landed here. */
-    private suspend fun finishSwap(clipId: String, job: Long, file: File) {
+    /** null＝贴上了；非 null＝顶回的人话（调用方决定自愈还是黄牌）。 */
+    private suspend fun finishSwap(clipId: String, job: Long, file: File): String? {
         if (_ui.value.view?.clip(clipId) == null) {
             file.delete()
             dropSwap(clipId)
-            return
+            return null                                     // 格子没了不是失败，是没必要
         }
-        edits.withLock {
+        val refused = edits.withLock {
             _ui.update { it.copy(busy = true) }
             try {
                 val view = api.clipsReplace(path, clipId, file.absolutePath)
@@ -1024,19 +1072,21 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                     )
                 }
                 markSwap(job, "landed")
+                null
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
                 Log.w(TAG, "clips.replace failed", error)
-                // The generated piece is fine and already paid for; the edit refused it. That is
-                // not 「没生成成」 - it is 「好了·没贴上」, with 再贴一次 next to it.
-                failLand(clipId, (error as? ApiException)?.message ?: error.message ?: t(R.string.swap_noFile))
+                // 贴被顶回＝多半是那一格和产物差几帧：回人话让调用方走 0 元自愈
+                // （平台重新对齐→重下→再贴），⛔一上来就把黄牌端给人看。
+                (error as? ApiException)?.message ?: error.message ?: t(R.string.swap_noFile)
             } finally {
                 _ui.update { it.copy(busy = false) }
                 saveSoon()
             }
         }
-        swapLoops.remove(clipId)
+        if (refused == null) swapLoops.remove(clipId)
+        return refused
     }
 
     /** The top bar's 撤销 is the way back: the clip as it stood before the generated one landed. */
