@@ -366,9 +366,14 @@ jobs:
       # own box behind that ticket file and is fetched here at ship time. The log line
       # below is the receipt: the local side waits on the object, pulls it in over the
       # internal endpoint and refuses it unless sha256 AND bytes match this line.
+      # Best effort only (12-20 深夜 second run): the runner's境外→境内 single 47MB PUT
+      # stalled at 0 bytes twice on a 480s clock — the direct ship can't be the build's
+      # critical path. The Concat-android-arm64 artifact below is the fallback channel;
+      # a green ZOS-SHIP line just makes the pull instant.
       - name: Ship to ZOS (zx)
         if: matrix.ship && inputs.ship_nonce != ''
-        timeout-minutes: 20
+        continue-on-error: true
+        timeout-minutes: 6
         env:
           NONCE: ${{ inputs.ship_nonce }}
         run: |
@@ -378,16 +383,10 @@ jobs:
           ( cd stage && zip -q9 ../ship.zip * )
           sha=$(sha256sum ship.zip | cut -d' ' -f1)
           size=$(stat -c%s ship.zip)
-          code=NOPE
-          for try in 1 2 3; do
-            code=$(curl -4 -sS -o put.out -w '%{http_code}' --http1.1 -H 'Expect:' --max-time 480 \
-                   -X PUT -T ship.zip -H 'Content-Type: application/octet-stream' "$url" || echo "CURL$?")
-            echo "ZOS-TRY $try http=$code"
-            [ "$code" = "200" ] && break
-            sleep $((15 * try))
-          done
+          code=$(curl -4 -sS -o put.out -w '%{http_code}' --http1.1 -H 'Expect:' --max-time 240 \
+                 -X PUT -T ship.zip -H 'Content-Type: application/octet-stream' "$url" || echo "CURL$?")
           echo "ZOS-SHIP http=$code sha256=$sha size=$size"
-          [ "$code" = "200" ] || { head -c 300 put.out; exit 1; }
+          [ "$code" = "200" ] || head -c 300 put.out
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
