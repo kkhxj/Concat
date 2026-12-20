@@ -29,6 +29,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -100,6 +101,15 @@ data class SwapSceneUi(
     val maxSec: Double = 0.0,
     val pics: Map<Long, ImageBitmap> = emptyMap(),
     val sending: Boolean = false,
+    /**
+     * 「无缝衔接」的上一段（12-20 深夜人令）：这条时间轴往前数、平台上**已出片且产物还在**的
+     * 那一枪 job id；0＝找不到（开关就开不动，旁边那句实话会解释为什么）。
+     */
+    val prevJob: Long = 0,
+    /** 这一格自己就是无缝衔接跑出来的产物时的那一枪（0＝不是）：给「下载拼接样片」用。 */
+    val seamSelf: Long = 0,
+    /** 拼接样片正在下载（0 元、几条现成产物接起来），按钮别让人连点。 */
+    val seamBusy: Boolean = false,
 ) {
     val generating: Boolean get() = genStatus == "running"
 }
@@ -171,7 +181,98 @@ class SwapSceneViewModel(application: Application) : AndroidViewModel(applicatio
                     error = if (wire != null && !wire.optBoolean("canRun", true)) text(R.string.swap_noChannel) else it.error,
                 )
             }
+            // 无缝衔接的两颗（12-20 深夜人令）都**问服务端**：本机那份牌子贴完就撕，
+            // ⛔拿"这次进程记过什么"当真相（接回进度的同一条教训）。
+            val prev = runCatching { io { findPrevJob(view, clip) } }.getOrDefault(0L)
+            val self = runCatching { io { seamSelfJob(view, clip) } }.getOrDefault(0L)
+            _ui.update { it.copy(prevJob = prev, seamSelf = self) }
         }
+    }
+
+    /**
+     * 上一段是哪一枪（12-20）：同轨上往前数最多四格——认两样现成的名字：
+     * 贴过 swap 产物的格子叫 `swap-<job>…`（job 直接在名字里，⛔再猜），
+     * link 抓下来的格子拿它的行去问历史。都问一句明细，**done 且产物还在、且是换人枪**才算。
+     * 相册直接导入又没跑过换人的：没有行也没有名字可对，就找不到——开关开不动，旁边实话一句。
+     */
+    private fun findPrevJob(view: ProjectView, clip: Clip): Long {
+        val earlier = view.clips
+            .filter { it.trackId == clip.trackId && it.kind == ClipKind.Video && it.id != clip.id && it.start < clip.start }
+            .sortedByDescending { it.start }
+        for (c in earlier.take(4)) {
+            val f = file(view, c) ?: continue
+            val landed = Regex("swap-(\\d+)").find(f.name)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            if (landed > 0L && swapJobUsable(landed)) return landed
+            val quick = Regex("link-(\\d+)-").find(f.name)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            if (quick > 0L) {
+                val rows = runCatching { get("/swap?video=$quick") }.getOrNull()?.optJSONArray("recent")
+                if (rows != null) for (i in 0 until rows.length()) {
+                    val r = rows.optJSONObject(i) ?: continue
+                    if (r.optString("status") != "done") continue
+                    val j = r.optLong("job", 0L)
+                    if (j > 0L && swapJobUsable(j)) return j
+                }
+            }
+        }
+        return 0L
+    }
+
+    /** 那一枪现在到底行不行：done、ready（产物字节还在平台上）、且是换人枪（去字幕的产物接不进链）。 */
+    private fun swapJobUsable(job: Long): Boolean {
+        val d = runCatching { get("/swap?job=$job") }.getOrNull() ?: return false
+        return d.optString("status") == "done" && d.optBoolean("ready") &&
+            d.optString("mode", "swap").ifBlank { "swap" } == "swap"
+    }
+
+    /** 这一格自己是不是无缝衔接跑出来的产物：名字里有 job，台账里 seam 开着、产物还 ready。 */
+    private fun seamSelfJob(view: ProjectView, clip: Clip): Long {
+        val f = file(view, clip) ?: return 0L
+        val job = Regex("swap-(\\d+)").find(f.name)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        if (job <= 0L) return 0L
+        val d = runCatching { get("/swap?job=$job") }.getOrNull() ?: return 0L
+        return if (d.optString("status") == "done" && d.optBoolean("ready") && d.optInt("seam", 0) > 0) job else 0L
+    }
+
+    /**
+     * 「下载拼接样片」（12-20 深夜人令「跑完以后可以直接下载，看效果是不是拼接好了」）：
+     * 平台把上一段+这一段的现成产物无损接成一条回给你（0 元，⛔再烧一枪生成）。
+     * 下完直接拉系统播放器看接缝；文件落缓存的 seam/ 目录（FileProvider 已放开）。
+     */
+    fun downloadStitch(job: Long) {
+        if (job <= 0L) return
+        val app = getApplication<Application>()
+        val dir = File(app.cacheDir, "seam").apply { mkdirs() }
+        val dst = File(dir, "seam-$job.mp4")
+        if (dst.isFile && dst.length() > 2048L) { play(dst); return }
+        _ui.update { it.copy(seamBusy = true, error = null) }
+        viewModelScope.launch {
+            val bytes = runCatching {
+                io { ZxAuth.download("/swap/stitch?job=$job", dst) }
+            }.getOrElse { why ->
+                if (why is CancellationException) throw why
+                dst.delete()
+                _ui.update { it.copy(seamBusy = false, error = why.message ?: text(R.string.swap_didNotWork)) }
+                return@launch
+            }
+            if (bytes <= 0L || !dst.isFile || dst.length() < 2048L) {
+                dst.delete()
+                _ui.update { it.copy(seamBusy = false, error = text(R.string.swap_seam_nostitch)) }
+            } else {
+                _ui.update { it.copy(seamBusy = false) }
+                play(dst)
+            }
+        }
+    }
+
+    /** 交系统播放器放这条样片（缓存目录经 FileProvider 授权，⛔"把文件发给你"那种事）。 */
+    private fun play(f: File) {
+        val app = getApplication<Application>()
+        val uri = androidx.core.content.FileProvider.getUriForFile(app, "${app.packageName}.files", f)
+        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW)
+            .setDataAndType(uri, "video/mp4")
+            .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { app.startActivity(intent) }
+            .onFailure { _ui.update { it.copy(error = text(R.string.swap_seam_noplay)) } }
     }
 
     /** The clip's file, as the project knows it. */
@@ -285,7 +386,8 @@ class SwapSceneViewModel(application: Application) : AndroidViewModel(applicatio
      * named the same two ways - its link row, or its digest. A sound only this phone holds
      * has no row to name, and the platform says so in its own words.
      */
-    fun send(model: EditorViewModel, view: ProjectView, clip: Clip, char: Long, scene: Long, audio: String) {
+    fun send(model: EditorViewModel, view: ProjectView, clip: Clip, char: Long, scene: Long, audio: String,
+             seam: Boolean = false, prev: Long = 0L) {
         val f = file(view, clip) ?: run {
             _ui.update { it.copy(error = text(R.string.swap_noLocalFile)) }
             return
@@ -324,6 +426,9 @@ class SwapSceneViewModel(application: Application) : AndroidViewModel(applicatio
                     // 相册替换/导入的字节平台没见过：开枪前拿这两个路径先补行（12-20 夜）
                     path = f.absolutePath,
                     audioPath = borrowed,
+                    // 无缝衔接＝开关＋上一段那枪的 id，平台拿 id 自己去取尾巴（12-20 人令）
+                    seam = seam && prev > 0L,
+                    prev = prev,
                 ),
             )
             _ui.update { it.copy(sending = false, genStatus = "") }
@@ -485,6 +590,8 @@ fun SwapSceneSheet(vm: SwapSceneViewModel, model: EditorViewModel, view: Project
     var scene by remember { mutableLongStateOf(lastPick?.second ?: 0L) }
     var audio by remember { mutableStateOf(model.lastSwapPick(clip.id)?.third ?: "orig") }
     var typed by remember { mutableStateOf("") }
+    // 开关默认不开（12-20 人令）；这一格在平台还压着一枪时，按那一枪台账的原样回显
+    var seam by remember(clip.id) { mutableStateOf(job?.request?.seam ?: false) }
     ToolPanel(stringResource(R.string.swap_title), onClose = close, scroll = false, padding = PaddingValues(0.dp)) {
         Column(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp).heightIn(max = 560.dp).verticalScroll(rememberScrollState()),
@@ -508,7 +615,8 @@ fun SwapSceneSheet(vm: SwapSceneViewModel, model: EditorViewModel, view: Project
                                     // （重开抽屉时人可能只补点了其中一个）。
                                     // 台账那一枪是去字幕就在⛔把它重开成换人枪（档位跟着台账走，12-20）
                                     if (running.request.mode.startsWith("detext")) vm.detext(model, view, clip, running.request.mode)
-                                    else vm.send(model, view, clip, running.request.char, running.request.scene, running.request.audio)
+                                    else vm.send(model, view, clip, running.request.char, running.request.scene, running.request.audio,
+                                        running.request.seam, running.request.prev)   // 无缝衔接照台账原样再来
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                             ) { Text(stringResource(R.string.swap_retry)) }
@@ -625,8 +733,43 @@ fun SwapSceneSheet(vm: SwapSceneViewModel, model: EditorViewModel, view: Project
                     color = if (char <= 0L) ConcatColors.warn else Palette.muted,
                     fontSize = 11.sp,
                 )
+                // 无缝衔接上一段（12-20 人令：抽屉里的开关，**默认不开**）。开了＝这一枪接在上一段
+                // 产物后面跑：手机只报上一段那枪的 id，尾巴由平台自己截了自己喂（⛔手机传两遍字节）。
+                val prevJob = if (ui.prevJob > 0L) ui.prevJob else model.prevDoneSwapJob(view, clip)
+                Row(
+                    Modifier.fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Palette.surface)
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            stringResource(R.string.swap_seam_title), fontSize = 12.sp,
+                            color = if (seam && prevJob > 0L) ConcatColors.accent else Palette.text,
+                        )
+                        Text(
+                            stringResource(if (prevJob > 0L) R.string.swap_seam_note else R.string.swap_seam_noprev),
+                            fontSize = 10.sp, color = Palette.muted,
+                        )
+                    }
+                    Switch(
+                        checked = seam && prevJob > 0L,
+                        onCheckedChange = { seam = it && prevJob > 0L },
+                        enabled = prevJob > 0L && job == null,
+                    )
+                }
+                // 这一格已经是无缝衔接跑出来的？给一条**完整的拼接样片**（上一段+这一段，0 元现接），
+                // 点开就放——接缝好不好，一条文件看到底（12-20 深夜人令）。
+                if (ui.seamSelf > 0L && job == null) {
+                    OutlinedButton(
+                        onClick = { vm.downloadStitch(ui.seamSelf) },
+                        enabled = !ui.seamBusy,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(stringResource(if (ui.seamBusy) R.string.swap_seam_sampleBusy else R.string.swap_seam_sample)) }
+                }
                 Button(
-                    onClick = { vm.send(model, view, clip, char, scene, audio); close() },
+                    onClick = { vm.send(model, view, clip, char, scene, audio, seam, prevJob); close() },
                     enabled = ui.signedIn && ready && !ui.sending && job == null,
                     modifier = Modifier.fillMaxWidth(),
                 ) {

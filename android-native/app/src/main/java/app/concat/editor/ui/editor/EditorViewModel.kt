@@ -81,6 +81,13 @@ data class SwapRequest(
      * 只是平台那头换了引擎。台账把这颗原样记着，接回来的时候⛔把去字幕念成换人。
      */
     val mode: String = "swap",
+    /**
+     * 无缝衔接上一段（12-20 深夜人令：抽屉里一个开关，**默认不开**）。开了就把上一段那一枪
+     * [prev] 一起报给平台，平台自己截上一段产物喂进链；手机⛔自己剪尾巴、⛔改链的口径。
+     */
+    val seam: Boolean = false,
+    /** 上一段在平台那一枪的 job id；[seam] 开着才有意义。 */
+    val prev: Long = 0,
 )
 
 /** One 换人换背景 job as the phone sees it: which clip it is for, and how far the platform got. */
@@ -660,6 +667,22 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     private val swapLoops = mutableMapOf<String, Job>()
 
     /**
+     * 「无缝衔接上一段」找上一段（12-20 人令）：同一条视频轨上、排在这格**前面**的最近一格，
+     * 它那一枪换人换背景已经出片（done 且平台有 job id）才算数——返回那枪的 job id，找不到回 0。
+     * 去字幕的产物不算"上一段"（尾巴是原片的尾巴，接不进换人链），没跑过/还在跑的都回 0。
+     */
+    fun prevDoneSwapJob(view: ProjectView, clip: Clip): Long {
+        val earlier = view.clips
+            .filter { it.trackId == clip.trackId && it.kind == ClipKind.Video && it.id != clip.id && it.start < clip.start }
+            .sortedByDescending { it.start }
+        for (c in earlier) {
+            val j = _ui.value.swaps[c.id] ?: continue
+            if (j.job > 0L && j.status == "done" && j.request.mode.ifBlank { "swap" } == "swap") return j.job
+        }
+        return 0L
+    }
+
+    /**
      * One clip's picture handed to the platform: it cuts that span, regenerates it with
      * another person in another room, and the phone brings the clip back and puts it in
      * place. Nothing here waits on it - the sheet is closed the moment this is called, the
@@ -719,6 +742,9 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                 .put("char", req.char).put("scene", req.scene).put("audio", snd)
                 .put("clip", req.clipId)          // 台账记下是哪一格：重开接得回来（12-19）
                 .put("mode", req.mode.ifBlank { "swap" })   // detext＝AI去字幕（缺省 swap＝旧行为一字不动）
+            // 无缝衔接（12-20 人令）：开关默认不开；开了才把这两颗递过去，平台拿 prev 那枪的
+            // 产物自己截尾巴喂链——手机⛔自己剪、⛔把上一段字节再传一遍。不开＝报文一字不增。
+            if (req.seam && req.prev > 0L) body.put("seam", true).put("prev", req.prev)
             // A refusal comes back as an answer, not as a thrown-away ask: the ledger line
             // the platform wrote (太短 / 超过一次能换的秒数 / 素材不在平台) is the sentence to show.
             val answer = runCatching { withContext(Dispatchers.IO) { ZxAuth.post("/swap", body) } }.getOrElse { why ->
@@ -819,6 +845,10 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             scene = row.optLong("scene", 0L),
             audio = row.optString("audio", "orig").ifBlank { "orig" },
             mode = row.optString("mode", "swap").ifBlank { "swap" },   // 去字幕接回来还写「去字幕中」
+            // 无缝衔接照台账回（台账里 seam＝档位数字）：这一枪当时开了接上一段，重开抽屉/
+            // 失败重试就还按开的原样再来，⛔把它悄悄退化成不接的一枪。
+            seam = row.optInt("seam", 0) > 0,
+            prev = row.optLong("prev", 0L),
         )
         return when {
             status == "done" -> {

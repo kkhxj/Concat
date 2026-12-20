@@ -7,5 +7,7 @@
     <cache-path name="exports" path="exports/" />
     <!-- What the updater's download may be handed to the system installer. -->
     <cache-path name="updates" path="updates/" />
+    <!-- 无缝衔接的拼接样片（12-20 人令"跑完直接下载看接缝"）：缓存目录，看完就没。 -->
+    <cache-path name="seam" path="seam/" />
     <files-path name="logs" path="app.concat.editor/logs/" />
 </paths>
