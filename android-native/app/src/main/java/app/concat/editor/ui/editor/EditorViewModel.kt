@@ -758,7 +758,10 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                 }
             }
         }
-        val row = up.getOrNull()?.optLong("id", 0L) ?: 0L
+        // /videos/upload 的回包把行包在 `video` 里（{"video":{…,"id":N},"dedup":…}）——
+        // 闸第一轮就红在按顶层 id 读：字节其实进了表，App 却会永远说「原片没传上平台」。
+        val got = up.getOrNull()
+        val row = got?.optJSONObject("video")?.optLong("id", 0L) ?: got?.optLong("id", 0L) ?: 0L
         return if (row > 0L) row to null
         else 0L to (up.exceptionOrNull()?.message ?: t(R.string.swap_uploadFail))
     }
