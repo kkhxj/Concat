@@ -302,9 +302,11 @@ class SwapSceneViewModel(application: Application) : AndroidViewModel(applicatio
                 // A link clip names its own row; the platform needs nothing else.
                 if (who.first > 0) "" else runCatching { io { sha256(f) } }.getOrDefault("")
             }
+            var borrowed = ""
             val sound = if (!audio.startsWith("clip:")) audio else {
                 val other = view.clip(audio.removePrefix("clip:"))
                 val of = other?.let { file(view, it) }
+                borrowed = of?.absolutePath ?: ""
                 val quick = of?.name?.let { Regex("link-(\\d+)-").find(it)?.groupValues?.get(1)?.toLongOrNull() } ?: 0L
                 if (quick > 0L) quick.toString() else of?.let { runCatching { io { sha256(it) } }.getOrDefault("orig") }.orEmpty()
             }
@@ -318,6 +320,9 @@ class SwapSceneViewModel(application: Application) : AndroidViewModel(applicatio
                     char = char,
                     scene = scene,
                     audio = sound.ifBlank { "orig" },
+                    // 相册替换/导入的字节平台没见过：开枪前拿这两个路径先补行（12-20 夜）
+                    path = f.absolutePath,
+                    audioPath = borrowed,
                 ),
             )
             _ui.update { it.copy(sending = false, genStatus = "") }

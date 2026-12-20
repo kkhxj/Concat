@@ -69,6 +69,13 @@ data class SwapRequest(
     val scene: Long = 0,
     /** `orig` (the clip's own sound), `none` (let the generator voice it) or a material. */
     val audio: String = "orig",
+    /**
+     * The clip's file on this phone (12-20 夜): a 替换'd or gallery-imported picture has no
+     * platform row yet, and the shot must not die at the door - the upload step needs it.
+     */
+    val path: String = "",
+    /** The borrowed sound clip's file, same reason, only when [audio] names a raw digest. */
+    val audioPath: String = "",
 )
 
 /** One 换人换背景 job as the phone sees it: which clip it is for, and how far the platform got. */
@@ -77,7 +84,9 @@ data class SwapJob(
     /** The platform's ledger row; 0 while the ask has not been accepted. */
     val job: Long = 0,
     /**
-     * `queued` / `running` / `pulling` (the bytes are on the wire) / `done` /
+     * `uploading` (the clip's own bytes are still on the phone - a 替换/相册 import goes
+     * through this before the platform will accept the shot, 12-20 夜) / `queued` /
+     * `running` / `pulling` (the bytes are on the wire) / `done` /
      * `failed` (the shot never happened) / `landfailed` (**the shot happened and
      * cost money** - only the last step, putting it on the clip, did not).
      *
@@ -661,11 +670,6 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         // shot on its pool, and starting a second one for the same clip is how a clip ends up
         // with two answers (12-19 resumeSwaps put old shots back into this map).
         if (_ui.value.swaps[request.clipId] != null) return say(t(R.string.swap_alreadyRunning))
-        val body = JSONObject()
-        if (request.video > 0) body.put("video", request.video) else body.put("sha", request.sha)
-        body.put("from", request.from).put("to", request.to)
-            .put("char", request.char).put("scene", request.scene).put("audio", request.audio)
-            .put("clip", request.clipId)          // 台账记下是哪一格：重开接得回来（12-19）
         _ui.update { it.copy(swaps = it.swaps + (request.clipId to SwapJob(request))) }
         viewModelScope.launch {
             // The badge just claimed this clip is busy, so it has to stay the truth: a shot the
@@ -687,6 +691,28 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                     return@launch
                 }
             }
+            // 平台只认自己见过的行（12-20 夜）：从相册**替换**/导入的那一格，字节只在这台手机上，
+            // 拿本地指纹去 /swap 会被门口挡下（400「平台里没有这条素材」）。先问这个号有没有现成的行
+            // （按词裁剪可能已经传过同一份 ⇒ ⛔再传一遍字节），没有就**先上传再开枪**——进度长在这一格
+            // 的牌子上，抽屉照旧即点即收。借来的配音素材是同一张嘴，一并先补行。
+            var req = request
+            if (req.video <= 0L) {
+                val (row, why) = ensureRow(req.clipId, req.sha, req.path)
+                if (row <= 0L) { failSwap(req.clipId, why ?: t(R.string.swap_notStarted)); return@launch }
+                req = req.copy(video = row, sha = "")
+            }
+            var snd = req.audio
+            if (snd.matches(Regex("[0-9a-f]{64}"))) {
+                val (row, why) = ensureRow(req.clipId, snd, req.audioPath)
+                if (row <= 0L) { failSwap(req.clipId, why ?: t(R.string.swap_notStarted)); return@launch }
+                snd = row.toString()
+            }
+            patchSwap(req.clipId) { it.copy(status = "queued", progress = 0, fetched = null) }
+            val body = JSONObject()
+            body.put("video", req.video)
+                .put("from", req.from).put("to", req.to)
+                .put("char", req.char).put("scene", req.scene).put("audio", snd)
+                .put("clip", req.clipId)          // 台账记下是哪一格：重开接得回来（12-19）
             // A refusal comes back as an answer, not as a thrown-away ask: the ledger line
             // the platform wrote (太短 / 超过一次能换的秒数 / 素材不在平台) is the sentence to show.
             val answer = runCatching { withContext(Dispatchers.IO) { ZxAuth.post("/swap", body) } }.getOrElse { why ->
@@ -703,6 +729,38 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             }
             watchSwap(request.clipId, job)
         }
+    }
+
+    /**
+     * 「这些字节在这个号名下有没有行？没有就把它传上来」（12-20 夜）。
+     * 成功给 (行号, null)；手机上交不出字节（文件没了）或平台拒收，给 (0, 该说的那句话)。
+     * 上传走格子的牌子（`uploading` + 字节进度）：抽屉早收下了，人继续剪别的。
+     * 服务端按 SHA-256 去重——传重了 ⛔占新盘，回来的就是那一行。
+     */
+    private suspend fun ensureRow(clipId: String, sha: String, path: String): Pair<Long, String?> {
+        if (sha.isBlank()) return 0L to t(R.string.swap_missing)
+        val known = runCatching {
+            withContext(Dispatchers.IO) { ZxAuth.get("/videos/has?sha=$sha") }.optLong("id", 0L)
+        }.getOrDefault(0L)
+        if (known > 0L) return known to null
+        val src = File(path)
+        if (!src.isFile) return 0L to t(R.string.swap_noLocalFile)
+        patchSwap(clipId) { it.copy(status = "uploading", progress = 0, error = null) }
+        val up = runCatching {
+            withContext(Dispatchers.IO) {
+                ZxAuth.uploadVideo(src) { sent, total ->
+                    patchSwap(clipId) {
+                        it.copy(
+                            progress = if (total > 0) ((sent * 99L) / total).toInt() else 0,
+                            fetched = sent to total,
+                        )
+                    }
+                }
+            }
+        }
+        val row = up.getOrNull()?.optLong("id", 0L) ?: 0L
+        return if (row > 0L) row to null
+        else 0L to (up.exceptionOrNull()?.message ?: t(R.string.swap_uploadFail))
     }
 
     /**

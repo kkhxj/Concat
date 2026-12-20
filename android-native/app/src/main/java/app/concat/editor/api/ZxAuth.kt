@@ -282,6 +282,56 @@ object ZxAuth {
     }
 
     /**
+     * Hand the platform a video the phone itself holds (12-20 夜: a clip 替换'd or imported
+     * from the gallery has no row there, and 换人换背景 refuses what it cannot name). The
+     * same door 按词裁剪 already uses - `/videos/upload`, streamed with byte progress, so a
+     * walk-away job can show how far the upload got. The server dedups by SHA-256: bytes it
+     * already holds cost no new disk and come back as that row.
+     */
+    fun uploadVideo(src: File, onProgress: (sent: Long, total: Long) -> Unit = { _, _ -> }): JSONObject {
+        val bound = "zxswap" + System.currentTimeMillis()
+        val safe = src.name.filter { it.isLetterOrDigit() || it == '.' || it == '-' }.take(60).ifBlank { "clip.mp4" }
+        val head = ("--$bound\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$safe\"\r\n" +
+            "Content-Type: application/octet-stream\r\n\r\n").toByteArray()
+        val tail = "\r\n--$bound--\r\n".toByteArray()
+        val total = head.size + src.length() + tail.size
+        val link = open("POST", "/videos/upload")
+        link.readTimeout = 120_000
+        try {
+            link.doOutput = true
+            link.setRequestProperty("Content-Type", "multipart/form-data; boundary=$bound")
+            link.setFixedLengthStreamingMode(total)
+            var sent = 0L
+            var mark = 0L
+            link.outputStream.use { out ->
+                out.write(head)
+                sent += head.size
+                src.inputStream().use { input ->
+                    val buf = ByteArray(1 shl 16)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        sent += n
+                        if (sent - mark >= 512 * 1024) {
+                            mark = sent
+                            onProgress(sent, total)
+                        }
+                    }
+                }
+                out.write(tail)
+            }
+            val code = link.responseCode
+            val body = read(link, code)
+            if (code == 401) drop()
+            if (code !in 200..299) throw IllegalStateException(said(code, body))
+            return JSONObject(body.ifBlank { "{}" })
+        } finally {
+            link.disconnect()
+        }
+    }
+
+    /**
      * A picture the platform holds (a role's sheet, a scene it generated), decoded small:
      * a drawer shows thumbnails, and a 2000px PNG a screen 120dp wide does not need.
      * Null when it cannot be had - a tile then simply stays empty.

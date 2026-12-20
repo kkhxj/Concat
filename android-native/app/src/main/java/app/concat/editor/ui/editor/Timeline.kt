@@ -189,6 +189,7 @@ fun Timeline(
         pulling = stringResource(R.string.swap_pulling),
         failed = stringResource(R.string.swap_failedBadge),
         landFailed = stringResource(R.string.swap_landFailBadge),
+        uploading = stringResource(R.string.swap_uploadingBadge),
     )
     val words = MainWords(
         cover = stringResource(R.string.phoneCover_title),
@@ -759,6 +760,7 @@ private fun DrawScope.drawClip(
         val said = when (swap.status) {
             "failed" -> shots.failed
             "landfailed" -> shots.landFailed
+            "uploading" -> fill(shots.uploading, swap.progress.coerceIn(0, 100))
             "queued" -> if (swap.ahead > 0) fill(shots.queued, swap.ahead) else shots.queuedOnly
             "pulling" -> shots.pulling
             else -> fill(shots.running, swap.progress)
@@ -940,6 +942,8 @@ private fun DrawScope.drawSelection(measurer: TextMeasurer, clip: Clip, left: Fl
 private class SwapWords(
     val running: String, val queued: String, val queuedOnly: String, val pulling: String,
     val failed: String, val landFailed: String,
+    /** 相册替换/导入的那一格：字节还在手机上，牌子先说「正在把原片传上去」（12-20 夜） */
+    val uploading: String,
 )
 
 /** The badge's words with the number in it. The resource is already Android-formatted

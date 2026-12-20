@@ -1468,8 +1468,7 @@
   "wordTrim.wasCut": "This clip was cut before - it now reads {0}s to {1}s of the file. Words outside that are still tappable: submitting reads back what you circled and cuts the rest, in one undo.",
   "wordTrim.restore": "Give this clip back the whole file",
   "wordTrim.clearRows": "Clear the list",
-  "wordTrim.cutMany": "Cut {0} segments by words"
-,
+  "wordTrim.cutMany": "Cut {0} segments by words",
   "swap.title": "Swap person and room",
   "swap.hint": "The platform cuts {0}s to {1}s of this clip's own file and has it re-made, then this clip shows the new one.",
   "swap.loading": "Reading the material library...",
@@ -1500,6 +1499,8 @@
   "swap.noLocalFile": "This clip's file is not on the phone anymore, so there is nothing to send.",
   "swap.working": "Generating",
   "swap.running": "Generating {0}%",
+  "swap.uploadingBadge": "Sending the clip up {0}%",
+  "swap.uploadFail": "The platform did not take the file",
   "swap.queued": "Waiting - {0} ahead",
   "swap.queuedOnly": "Waiting to start",
   "swap.pulling": "Bringing the new clip back",
