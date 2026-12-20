@@ -330,6 +330,43 @@ class SwapSceneViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    /**
+     * AI去字幕（12-20 人令）：同一枪、同一条队，平台那头走火山引擎的去字幕。
+     * 12-20 晚人令「两个口子都开」：mode＝"detext"（默认，只擦下半屏居中白字）
+     * 或 "detext-text"（整幅全去，含标题人名条）——档位由确认页的开关定，⛔界面替人选死。
+     * ⛔台词表、⛔挑人挑房：这一档唯一的决定就是「选中那一格」+「擦哪一片」。
+     */
+    fun detext(model: EditorViewModel, view: ProjectView, clip: Clip, mode: String = "detext") {
+        val f = file(view, clip) ?: run {
+            _ui.update { it.copy(error = text(R.string.swap_noLocalFile)) }
+            return
+        }
+        val span = window(clip)
+        _ui.update { it.copy(sending = true, error = null) }
+        viewModelScope.launch {
+            val who = identify(view, clip)
+            if (who.first <= 0L && who.second.isBlank()) {
+                _ui.update { it.copy(sending = false, error = text(R.string.swap_missing)) }
+                return@launch
+            }
+            val digest = who.second.ifBlank {
+                if (who.first > 0) "" else runCatching { io { sha256(f) } }.getOrDefault("")
+            }
+            model.swap(
+                SwapRequest(
+                    clipId = clip.id,
+                    video = who.first,
+                    sha = digest,
+                    from = span.first,
+                    to = span.second,
+                    path = f.absolutePath,
+                    mode = mode,
+                ),
+            )
+            _ui.update { it.copy(sending = false, genStatus = "") }
+        }
+    }
+
     /** Back to a blank slate for the next clip: only the picks that would mislead. */
     fun stop() {
         gen?.cancel()
@@ -469,7 +506,9 @@ fun SwapSceneSheet(vm: SwapSceneViewModel, model: EditorViewModel, view: Project
                                     model.dropSwap(clip.id)
                                     // 重试＝原样重开这一枪：按台账原参，⛔按屏幕上此刻的状态
                                     // （重开抽屉时人可能只补点了其中一个）。
-                                    vm.send(model, view, clip, running.request.char, running.request.scene, running.request.audio)
+                                    // 台账那一枪是去字幕就在⛔把它重开成换人枪（档位跟着台账走，12-20）
+                                    if (running.request.mode.startsWith("detext")) vm.detext(model, view, clip, running.request.mode)
+                                    else vm.send(model, view, clip, running.request.char, running.request.scene, running.request.audio)
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                             ) { Text(stringResource(R.string.swap_retry)) }
@@ -597,6 +636,110 @@ fun SwapSceneSheet(vm: SwapSceneViewModel, model: EditorViewModel, view: Project
                 if (ui.maxSec > 0 && span.second - span.first > ui.maxSec) {
                     Text(stringResource(R.string.swap_tooLong, "%.0f".format(ui.maxSec)), color = ConcatColors.warn, fontSize = 12.sp)
                 }
+            }
+        }
+    }
+}
+
+/**
+ * AI去字幕的确认页（原型 ②，12-20）：就一屏、没得挑——说清这一段、要花多少钱等多久、
+ * 实话一句，然后【执行】。点执行抽屉立刻收，进度长在这一格上（同换人换背景那一套）。
+ */
+@Composable
+fun DetextSheet(vm: SwapSceneViewModel, model: EditorViewModel, view: ProjectView, clip: Clip, job: SwapJob?, onDismiss: () -> Unit) {
+    val ui by vm.ui.collectAsStateWithLifecycle()
+    val close = {
+        vm.detach()
+        onDismiss()
+    }
+    val span = vm.window(clip)
+    ToolPanel(stringResource(R.string.detext_title), onClose = close, scroll = false, padding = PaddingValues(0.dp)) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp).heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                stringResource(R.string.detext_hint, "%.2f".format(span.first), "%.2f".format(span.second)),
+                color = Palette.muted, fontSize = 11.sp,
+            )
+            // 12-20 人令"两个口子都开、⛔二选一"：默认下半屏白字（Subtitle 自动），整幅全去（Text）随时可切
+            var dtMode by remember { mutableStateOf("detext") }
+            Text(stringResource(R.string.detext_mode_title), fontSize = 12.sp, color = Palette.text)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                listOf(
+                    "detext" to R.string.detext_mode_sub,
+                    "detext-text" to R.string.detext_mode_text,
+                ).forEach { (key, res) ->
+                    val picked = dtMode == key
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Palette.surface)
+                            .border(if (picked) 2.dp else 1.dp, if (picked) ConcatColors.accent else ConcatColors.line, RoundedCornerShape(10.dp))
+                            .clickable { dtMode = key }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(stringResource(res), fontSize = 12.sp, color = if (picked) ConcatColors.accent else Palette.text)
+                        Text(
+                            stringResource(if (key == "detext") R.string.detext_mode_sub_note else R.string.detext_mode_text_note),
+                            fontSize = 10.sp, color = Palette.muted,
+                        )
+                    }
+                }
+            }
+            ui.error?.let { Text(it, color = ConcatColors.warn, fontSize = 12.sp) }
+            job?.let { running ->
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    when (running.status) {
+                        "failed" -> {
+                            Text(running.error ?: stringResource(R.string.swap_didNotWork), color = ConcatColors.warn, fontSize = 12.sp)
+                            OutlinedButton(
+                                onClick = {
+                                    model.dropSwap(clip.id)
+                                    vm.detext(model, view, clip, running.request.mode)   // 重试＝同一档原样再来，⛔悄悄变回换人枪
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text(stringResource(R.string.swap_retry)) }
+                        }
+                        // 片子在平台上是好的、钱已花，只是最后没贴上：只许补贴⛔重新开枪（同换人那档的口径）
+                        "landfailed" -> {
+                            Text(stringResource(R.string.swap_landFailHint), color = ConcatColors.warn, fontSize = 12.sp)
+                            Button(onClick = { model.retryLand(clip.id) }, modifier = Modifier.fillMaxWidth()) {
+                                Text(stringResource(R.string.swap_retryLand))
+                            }
+                            OutlinedButton(onClick = { model.dropSwap(clip.id) }, modifier = Modifier.fillMaxWidth()) {
+                                Text(stringResource(R.string.swap_landDrop))
+                            }
+                        }
+                        "pulling" -> JobProgress(stringResource(R.string.swap_pulling), 0.95f)
+                        else -> JobProgress(
+                            if (running.status == "queued" && running.ahead > 0) {
+                                stringResource(R.string.swap_queued, running.ahead)
+                            } else {
+                                running.stage.ifBlank { stringResource(R.string.detext_working) }
+                            },
+                            running.progress / 100f,
+                        )
+                    }
+                }
+            }
+            if (ui.signedIn) {
+                Text(stringResource(R.string.detext_what), fontSize = 12.sp)
+                Text(stringResource(R.string.detext_cost), color = Palette.muted, fontSize = 11.sp)
+                Button(
+                    onClick = { vm.detext(model, view, clip, dtMode); close() },
+                    enabled = !ui.sending && job == null,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(stringResource(if (ui.sending) R.string.swap_sending else R.string.swap_run))
+                }
+                if (ui.maxSec > 0 && span.second - span.first > ui.maxSec) {
+                    Text(stringResource(R.string.swap_tooLong, "%.0f".format(ui.maxSec)), color = ConcatColors.warn, fontSize = 12.sp)
+                }
+            } else {
+                Text(stringResource(R.string.swap_signedOut), color = ConcatColors.warn, fontSize = 12.sp)
             }
         }
     }

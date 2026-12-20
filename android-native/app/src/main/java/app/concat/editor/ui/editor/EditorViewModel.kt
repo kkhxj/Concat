@@ -76,6 +76,11 @@ data class SwapRequest(
     val path: String = "",
     /** The borrowed sound clip's file, same reason, only when [audio] names a raw digest. */
     val audioPath: String = "",
+    /**
+     * `swap`（换人换背景，缺省）/ `detext`（AI去字幕，12-20 人令）：同一条链、同一个口子，
+     * 只是平台那头换了引擎。台账把这颗原样记着，接回来的时候⛔把去字幕念成换人。
+     */
+    val mode: String = "swap",
 )
 
 /** One 换人换背景 job as the phone sees it: which clip it is for, and how far the platform got. */
@@ -713,6 +718,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                 .put("from", req.from).put("to", req.to)
                 .put("char", req.char).put("scene", req.scene).put("audio", snd)
                 .put("clip", req.clipId)          // 台账记下是哪一格：重开接得回来（12-19）
+                .put("mode", req.mode.ifBlank { "swap" })   // detext＝AI去字幕（缺省 swap＝旧行为一字不动）
             // A refusal comes back as an answer, not as a thrown-away ask: the ledger line
             // the platform wrote (太短 / 超过一次能换的秒数 / 素材不在平台) is the sentence to show.
             val answer = runCatching { withContext(Dispatchers.IO) { ZxAuth.post("/swap", body) } }.getOrElse { why ->
@@ -812,6 +818,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             char = row.optLong("char", 0L),
             scene = row.optLong("scene", 0L),
             audio = row.optString("audio", "orig").ifBlank { "orig" },
+            mode = row.optString("mode", "swap").ifBlank { "swap" },   // 去字幕接回来还写「去字幕中」
         )
         return when {
             status == "done" -> {
@@ -1120,15 +1127,20 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     }
 
     /** The toolbar's label while a clip is being made: 生成中 42%, or 前面还有 2 个. */
-    fun swapNote(clipId: String): String? {
+    fun swapNote(clipId: String, mode: String = "swap"): String? {
         val job = _ui.value.swaps[clipId] ?: return null
+        // 按钮后缀只报**自己这一档**的枪：去字幕跑着时「换人换背景」⛔跟着念「去字幕中」（12-20）
+        // ⚠ 去字幕族有两档（detext＝下半屏白字 / detext-text＝整幅，12-20 晚人令「两个口子都开」）⇒
+        //   问 "detext" 时两档都算自己人，⛔整幅枪跑着、按钮上却一声不吭
+        val mine = if (mode == "detext") job.request.mode.startsWith("detext") else job.request.mode == mode
+        if (!mine) return null
         return when {
             job.status == "failed" -> t(R.string.swap_failedBadge)
             job.status == "landfailed" -> t(R.string.swap_landFailBadge)
             job.status == "queued" && job.ahead > 0 -> t(R.string.swap_queued, job.ahead)
             job.status == "queued" -> t(R.string.swap_queuedOnly)
             job.status == "pulling" -> t(R.string.swap_pulling)
-            else -> t(R.string.swap_running, job.progress)
+            else -> t(if (job.request.mode.startsWith("detext")) R.string.detext_running else R.string.swap_running, job.progress)
         }
     }
 

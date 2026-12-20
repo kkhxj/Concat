@@ -190,6 +190,7 @@ fun Timeline(
         failed = stringResource(R.string.swap_failedBadge),
         landFailed = stringResource(R.string.swap_landFailBadge),
         uploading = stringResource(R.string.swap_uploadingBadge),
+        detextRunning = stringResource(R.string.detext_running),
     )
     val words = MainWords(
         cover = stringResource(R.string.phoneCover_title),
@@ -763,7 +764,8 @@ private fun DrawScope.drawClip(
             "uploading" -> fill(shots.uploading, swap.progress.coerceIn(0, 100))
             "queued" -> if (swap.ahead > 0) fill(shots.queued, swap.ahead) else shots.queuedOnly
             "pulling" -> shots.pulling
-            else -> fill(shots.running, swap.progress)
+            else -> if (swap.request.mode.startsWith("detext")) fill(shots.detextRunning, swap.progress)
+                    else fill(shots.running, swap.progress)
         }
         val badge = when {
             dead -> Color(0xFF8A2222)
@@ -944,6 +946,8 @@ private class SwapWords(
     val failed: String, val landFailed: String,
     /** 相册替换/导入的那一格：字节还在手机上，牌子先说「正在把原片传上去」（12-20 夜） */
     val uploading: String,
+    /** AI去字幕那一枪（12-20 人令）：同一块牌子，字要说「去字幕中」，⛔冒充换人。 */
+    val detextRunning: String,
 )
 
 /** The badge's words with the number in it. The resource is already Android-formatted

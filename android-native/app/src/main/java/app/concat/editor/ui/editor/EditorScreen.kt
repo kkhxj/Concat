@@ -109,10 +109,10 @@ import kotlinx.coroutines.delay
 private enum class Menu { Root, Audio, Text }
 
 /** A tool's options, open above the toolbar. */
-private enum class Panel { Speed, Volume, Opacity, Fade, Crop, Mask, Animation, TextNew, TextEdit, Effects, Filters, Transitions, Aspect, Background, Captions, Speech, Voiceover, AiDub, Stickers, Cover, MediaChoice, Grab, WordTrim, SwapScene }
+private enum class Panel { Speed, Volume, Opacity, Fade, Crop, Mask, Animation, TextNew, TextEdit, Effects, Filters, Transitions, Aspect, Background, Captions, Speech, Voiceover, AiDub, Stickers, Cover, MediaChoice, Grab, WordTrim, SwapScene, Detext }
 
 /** The panels that belong to the selected clip, closed when it is let go. */
-private val CLIP_PANELS = setOf(Panel.Speed, Panel.Volume, Panel.Opacity, Panel.Fade, Panel.Crop, Panel.Mask, Panel.Animation, Panel.TextEdit, Panel.Effects, Panel.Filters, Panel.WordTrim, Panel.SwapScene)
+private val CLIP_PANELS = setOf(Panel.Speed, Panel.Volume, Panel.Opacity, Panel.Fade, Panel.Crop, Panel.Mask, Panel.Animation, Panel.TextEdit, Panel.Effects, Panel.Filters, Panel.WordTrim, Panel.SwapScene, Panel.Detext)
 
 /** One tool of the bottom toolbar. */
 private class Tool(val icon: ImageVector, val label: String, val enabled: Boolean = true, val active: Boolean = false, val onClick: () -> Unit)
@@ -444,6 +444,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                                 Panel.Grab -> LinkGrabSheet(grab, model, onDismiss = close)
                                 Panel.WordTrim -> selected?.let { clip -> view?.let { v -> WordTrimSheet(wordTrim, model, v, clip, onDismiss = close) } }
                                 Panel.SwapScene -> selected?.let { clip -> view?.let { v -> SwapSceneSheet(swapScene, model, v, clip, ui.swaps[clip.id], onDismiss = close) } }
+                                Panel.Detext -> selected?.let { clip -> view?.let { v -> DetextSheet(swapScene, model, v, clip, ui.swaps[clip.id], onDismiss = close) } }
                                 null -> Unit
                             }
                         }
@@ -764,6 +765,12 @@ private fun toolsFor(selected: Clip?, menu: Menu, mainTrackId: String?, panel: P
             val name = stringResource(R.string.swap_title)
             add(Tool(ConcatIcons.Wand, if (note == null) name else "$name · $note",
                 active = panel == Panel.SwapScene, onClick = open(Panel.SwapScene)))
+            // AI去字幕（12-20 人令）：紧挨「换人换背景」后面。名字永远不变，状态只做后缀
+            // （和换人同一把尺）。跑着时后缀照走，去字幕的进度字样跟着台账 mode 走。
+            val detextNote = m.swapNote(selected.id, "detext")
+            val detextName = stringResource(R.string.detext_title)
+            add(Tool(ConcatIcons.Sparkle, if (detextNote == null) detextName else "$detextName · $detextNote",
+                active = panel == Panel.Detext, onClick = open(Panel.Detext)))
         }
         if (selected.kind != ClipKind.Text) add(Tool(ConcatIcons.SpeedConstant, stringResource(R.string.common_speed), active = panel == Panel.Speed, onClick = open(Panel.Speed)))
         if (sound) add(Tool(ConcatIcons.Volume, stringResource(R.string.phoneCommon_volume), active = panel == Panel.Volume, onClick = open(Panel.Volume)))
