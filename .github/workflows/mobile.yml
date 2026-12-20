@@ -76,6 +76,12 @@ on:
       - "docs/**"
       - "scripts/readme/**"
   workflow_dispatch:
+    inputs:
+      zos_put:
+        description: Optional one-shot presigned PUT URL - the arm64 bundle ships straight to object storage (zx pipeline, 12-20)
+        required: false
+        type: string
+        default: ""
 
 # Keyed by the calling workflow too, so a call from a release never shares
 # a group with a pull request's run. A pull request's run is superseded by
@@ -352,6 +358,28 @@ jobs:
           cp "$APK" "stage/Concat-$VERSION-android-${{ matrix.abi }}.apk"
           ls -l stage
 
+      # zx (12-20): this box pulls from GitHub's artifact blob at ~60KB/s, so when a
+      # one-shot PUT URL is handed in at dispatch, the build box - which has real
+      # bandwidth - ships the bundle straight to our object store instead. The log
+      # line below is the receipt: the local side waits on the object, pulls it in
+      # over the internal endpoint and refuses it unless sha256 AND bytes match
+      # this line (a public fork's run metadata is readable by anyone, so neither
+      # the URL nor a bucket-side marker can be the source of truth - the log is).
+      - name: Ship to ZOS (zx)
+        if: matrix.ship && inputs.zos_put != ''
+        timeout-minutes: 15
+        env:
+          URL: ${{ inputs.zos_put }}
+        run: |
+          set -euo pipefail
+          ( cd stage && zip -q9 ../ship.zip * )
+          sha=$(sha256sum ship.zip | cut -d' ' -f1)
+          size=$(stat -c%s ship.zip)
+          code=$(curl -4 -sS -o put.out -w '%{http_code}' --max-time 600 -X PUT -T ship.zip \
+                 -H 'Content-Type: application/octet-stream' "$URL")
+          echo "ZOS-SHIP http=$code sha256=$sha size=$size"
+          [ "$code" = "200" ] || { head -c 400 put.out; exit 1; }
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           # Concat-* is what a release publishes; the emulator's APK is
@@ -435,8 +463,8 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-boot-anim -camera-back none -camera-front none
           disable-animations: true
           script: |
-            scripts/ci/smoke-android.sh --out smoke-android --wait 60 --package app.concat.editor.zx apk/Concat-*.apk
-            scripts/ci/smoke-android.sh --out smoke-android/export --no-install --package app.concat.editor.zx --export src/crates/concat-media/fixtures/picture-starts-late.mov apk/Concat-*.apk
+            scripts/ci/smoke-android.sh --out smoke-android --wait 60 apk/Concat-*.apk
+            scripts/ci/smoke-android.sh --out smoke-android/export --no-install --export src/crates/concat-media/fixtures/picture-starts-late.mov apk/Concat-*.apk
 
       # The log, the screenshot and the rest, pass or fail.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
