@@ -450,7 +450,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                                 Panel.WordTrim -> selected?.let { clip -> view?.let { v -> WordTrimSheet(wordTrim, model, v, clip, onDismiss = close) } }
                                 Panel.SwapScene -> selected?.let { clip -> view?.let { v -> SwapSceneSheet(swapScene, model, v, clip, ui.swaps[clip.id], onDismiss = close) } }
                                 Panel.Detext -> selected?.let { clip -> view?.let { v -> DetextSheet(swapScene, model, v, clip, ui.swaps[clip.id], onDismiss = close) } }
-                                Panel.Oral -> selected?.let { clip -> view?.let { v -> OralSheet(oralSheet, model, v, clip, ui.swaps[clip.id], onDismiss = close) } }
+                                Panel.Oral -> selected?.let { clip -> view?.let { v -> OralSheet(oralSheet, model, v, clip, ui.swaps[clip.id]?.takeIf { it.request.mode == "oral" }, onDismiss = close) } }
                                 null -> Unit
                             }
                         }
