@@ -109,10 +109,10 @@ import kotlinx.coroutines.delay
 private enum class Menu { Root, Audio, Text }
 
 /** A tool's options, open above the toolbar. */
-private enum class Panel { Speed, Volume, Opacity, Fade, Crop, Mask, Animation, TextNew, TextEdit, Effects, Filters, Transitions, Aspect, Background, Captions, Speech, Voiceover, AiDub, Stickers, Cover, MediaChoice, Grab, WordTrim, SwapScene, Detext }
+private enum class Panel { Speed, Volume, Opacity, Fade, Crop, Mask, Animation, TextNew, TextEdit, Effects, Filters, Transitions, Aspect, Background, Captions, Speech, Voiceover, AiDub, Stickers, Cover, MediaChoice, Grab, WordTrim, SwapScene, Detext, Oral }
 
 /** The panels that belong to the selected clip, closed when it is let go. */
-private val CLIP_PANELS = setOf(Panel.Speed, Panel.Volume, Panel.Opacity, Panel.Fade, Panel.Crop, Panel.Mask, Panel.Animation, Panel.TextEdit, Panel.Effects, Panel.Filters, Panel.WordTrim, Panel.SwapScene, Panel.Detext)
+private val CLIP_PANELS = setOf(Panel.Speed, Panel.Volume, Panel.Opacity, Panel.Fade, Panel.Crop, Panel.Mask, Panel.Animation, Panel.TextEdit, Panel.Effects, Panel.Filters, Panel.WordTrim, Panel.SwapScene, Panel.Detext, Panel.Oral)
 
 /** One tool of the bottom toolbar. */
 private class Tool(val icon: ImageVector, val label: String, val enabled: Boolean = true, val active: Boolean = false, val onClick: () -> Unit)
@@ -164,6 +164,11 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
     val swapScene: SwapSceneViewModel = viewModel(
         key = "$path#$session#swapscene",
         factory = viewModelFactory { initializer { SwapSceneViewModel(application) } },
+    )
+    // AI口播二创（12-22）：跑着的枪在项目机器里，抽屉状态丢了不丢枪（同换人换背景）。
+    val oralSheet: OralSheetViewModel = viewModel(
+        key = "$path#$session#oralsheet",
+        factory = viewModelFactory { initializer { OralSheetViewModel(application) } },
     )
     val catalogue: CatalogueViewModel = viewModel(
         key = "catalogue",
@@ -445,6 +450,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                                 Panel.WordTrim -> selected?.let { clip -> view?.let { v -> WordTrimSheet(wordTrim, model, v, clip, onDismiss = close) } }
                                 Panel.SwapScene -> selected?.let { clip -> view?.let { v -> SwapSceneSheet(swapScene, model, v, clip, ui.swaps[clip.id], onDismiss = close) } }
                                 Panel.Detext -> selected?.let { clip -> view?.let { v -> DetextSheet(swapScene, model, v, clip, ui.swaps[clip.id], onDismiss = close) } }
+                                Panel.Oral -> selected?.let { clip -> view?.let { v -> OralSheet(oralSheet, model, v, clip, ui.swaps[clip.id], onDismiss = close) } }
                                 null -> Unit
                             }
                         }
@@ -771,6 +777,12 @@ private fun toolsFor(selected: Clip?, menu: Menu, mainTrackId: String?, panel: P
             val detextName = stringResource(R.string.detext_title)
             add(Tool(ConcatIcons.Sparkle, if (detextNote == null) detextName else "$detextName · $detextNote",
                 active = panel == Panel.Detext, onClick = open(Panel.Detext)))
+            // AI口播二创（12-22）：同一格上再演一条——新台词新动作，人景房照旧。规矩同前两把：
+            // 名字永远是「AI口播」，状态只做后缀；同一格⛔同时跑两枪（项目机器管着）。
+            val oralNote = m.swapNote(selected.id, "oral")
+            val oralName = stringResource(R.string.oral_title)
+            add(Tool(ConcatIcons.Mic, if (oralNote == null) oralName else "$oralName · $oralNote",
+                active = panel == Panel.Oral, onClick = open(Panel.Oral)))
         }
         if (selected.kind != ClipKind.Text) add(Tool(ConcatIcons.SpeedConstant, stringResource(R.string.common_speed), active = panel == Panel.Speed, onClick = open(Panel.Speed)))
         if (sound) add(Tool(ConcatIcons.Volume, stringResource(R.string.phoneCommon_volume), active = panel == Panel.Volume, onClick = open(Panel.Volume)))

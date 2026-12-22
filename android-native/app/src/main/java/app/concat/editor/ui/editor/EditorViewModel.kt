@@ -88,6 +88,17 @@ data class SwapRequest(
     val seam: Boolean = false,
     /** 上一段在平台那一枪的 job id；[seam] 开着才有意义。 */
     val prev: Long = 0,
+    /**
+     * AI口播二创（12-22）走 mode="oral" 时才用得上这几颗：档位（basic/flag）、声音三选
+     * （model/tts/mine）、出卡确认后的提示词全文、场景图（人景融合参考帧）、分辨率、台词。
+     * 换人换背景的枪⛔读它们（全是缺省值＝行为一字不变）。
+     */
+    val tier: String = "basic",
+    val audioMode: String = "model",
+    val promptText: String = "",
+    val anchorId: Long = 0,
+    val res: String = "480",
+    val lineText: String = "",
 )
 
 /** One 换人换背景 job as the phone sees it: which clip it is for, and how far the platform got. */
@@ -667,17 +678,27 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     private val swapLoops = mutableMapOf<String, Job>()
 
     /**
+     * 这一枪挂在哪组口子上（12-22）：换人换背景走 /swap*，AI口播二创走 /oral*——
+     * **同一条状态机**（排队/接回/下载/贴格一个不复制），只有端点、台账口和落盘名字不同。
+     */
+    private fun shotBase(mode: String?): String = if (mode == "oral") "oral" else "swap"
+    private fun modeOf(clipId: String): String =
+        _ui.value.swaps[clipId]?.request?.mode.orEmpty().ifBlank { "swap" }
+    private fun shotFile(clipId: String, job: Long): File =
+        File(app.mediaDir, "${'$'}{shotBase(modeOf(clipId))}-${'$'}job.mp4")
+
+    /**
      * 「无缝衔接上一段」找上一段（12-20 人令）：同一条视频轨上、排在这格**前面**的最近一格，
      * 它那一枪换人换背景已经出片（done 且平台有 job id）才算数——返回那枪的 job id，找不到回 0。
      * 去字幕的产物不算"上一段"（尾巴是原片的尾巴，接不进换人链），没跑过/还在跑的都回 0。
      */
-    fun prevDoneSwapJob(view: ProjectView, clip: Clip): Long {
+    fun prevDoneSwapJob(view: ProjectView, clip: Clip, forMode: String = "swap"): Long {
         val earlier = view.clips
             .filter { it.trackId == clip.trackId && it.kind == ClipKind.Video && it.id != clip.id && it.start < clip.start }
             .sortedByDescending { it.start }
         for (c in earlier) {
             val j = _ui.value.swaps[c.id] ?: continue
-            if (j.job > 0L && j.status == "done" && j.request.mode.ifBlank { "swap" } == "swap") return j.job
+            if (j.job > 0L && j.status == "done" && j.request.mode.ifBlank { "swap" } == forMode) return j.job
         }
         return 0L
     }
@@ -707,7 +728,9 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             val view = _ui.value.view
             if (view != null) {
                 val row = (runCatching {
-                    withContext(Dispatchers.IO) { ZxAuth.get("/swap/mine") }.optJSONArray("jobs")
+                    withContext(Dispatchers.IO) {
+                        ZxAuth.get("/${'$'}{shotBase(request.mode)}/mine")
+                    }.optJSONArray("jobs")
                 }.getOrNull()?.let { rows ->
                     (0 until rows.length()).asSequence().mapNotNull { rows.optJSONObject(it) }.firstOrNull {
                         it.optString("clip") == request.clipId && it.optString("status") in ONGOING &&
@@ -733,21 +756,37 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             if (snd.matches(Regex("[0-9a-f]{64}"))) {
                 val (row, why) = ensureRow(req.clipId, snd, req.audioPath)
                 if (row <= 0L) { failSwap(req.clipId, why ?: t(R.string.swap_notStarted)); return@launch }
-                snd = row.toString()
+                // 口播档补完行**仍按 sha 交**（12-22）：平台 audioResolve 拿数字先查配音表，
+                // videos 行号撞上一条别人的 voice_jobs 行会被误判越权——sha 没有这种撞法。
+                if (req.mode != "oral") snd = row.toString()
             }
             patchSwap(req.clipId) { it.copy(status = "queued", progress = 0, fetched = null) }
-            val body = JSONObject()
-            body.put("video", req.video)
-                .put("from", req.from).put("to", req.to)
-                .put("char", req.char).put("scene", req.scene).put("audio", snd)
-                .put("clip", req.clipId)          // 台账记下是哪一格：重开接得回来（12-19）
-                .put("mode", req.mode.ifBlank { "swap" })   // detext＝AI去字幕（缺省 swap＝旧行为一字不动）
-            // 无缝衔接（12-20 人令）：开关默认不开；开了才把这两颗递过去，平台拿 prev 那枪的
-            // 产物自己截尾巴喂链——手机⛔自己剪、⛔把上一段字节再传一遍。不开＝报文一字不增。
-            if (req.seam && req.prev > 0L) body.put("seam", true).put("prev", req.prev)
+            val body = if (req.mode == "oral") {
+                // AI口播二创（12-22）：确认稿+档位+声音三选，平台按 tier/audioMode 选引擎。
+                // 自己念的干音已按 sha 交过行（ensureRow 那一步），平台按内容认它。
+                JSONObject().put("video", req.video)
+                    .put("from", req.from).put("to", req.to)
+                    .put("tier", req.tier.ifBlank { "basic" })
+                    .put("audioMode", req.audioMode.ifBlank { "model" })
+                    .put("audio", snd).put("anchor", req.anchorId)
+                    .put("promptText", req.promptText).put("res", req.res.ifBlank { "480" })
+                    .put("clip", req.clipId).put("line", req.lineText)
+                    .also { if (req.seam && req.prev > 0L) it.put("seam", true).put("prev", req.prev) }
+            } else {
+                JSONObject().put("video", req.video)
+                    .put("from", req.from).put("to", req.to)
+                    .put("char", req.char).put("scene", req.scene).put("audio", snd)
+                    .put("clip", req.clipId)          // 台账记下是哪一格：重开接得回来（12-19）
+                    .put("mode", req.mode.ifBlank { "swap" })   // detext＝AI去字幕（缺省 swap＝旧行为一字不动）
+                    // 无缝衔接（12-20 人令）：开关默认不开；开了才把这两颗递过去，平台拿 prev 那枪的
+                    // 产物自己截尾巴喂链——手机⛔自己剪、⛔把上一段字节再传一遍。不开＝报文一字不增。
+                    .also { if (req.seam && req.prev > 0L) it.put("seam", true).put("prev", req.prev) }
+            }
             // A refusal comes back as an answer, not as a thrown-away ask: the ledger line
             // the platform wrote (太短 / 超过一次能换的秒数 / 素材不在平台) is the sentence to show.
-            val answer = runCatching { withContext(Dispatchers.IO) { ZxAuth.post("/swap", body) } }.getOrElse { why ->
+            val answer = runCatching {
+                withContext(Dispatchers.IO) { ZxAuth.post("/${'$'}{shotBase(req.mode)}", body) }
+            }.getOrElse { why ->
                 if (why is CancellationException) throw why
                 JSONObject().put("err", why.message ?: t(R.string.swap_didNotWork))
             }
@@ -811,13 +850,16 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     fun resumeSwaps(view: ProjectView) {
         if (ZxAuth.token().isBlank()) return
         viewModelScope.launch {
-            val rows = runCatching {
-                withContext(Dispatchers.IO) { ZxAuth.get("/swap/mine") }.optJSONArray("jobs")
-            }.getOrNull() ?: return@launch
             var picked = 0
-            for (i in 0 until rows.length()) {
-                val row = rows.optJSONObject(i) ?: continue
-                if (followSwap(row, view)) picked++
+            // 12-22：口播二创接同一条状态机——两个台账口都问，行里 mode 认门。
+            for (path in listOf("/swap/mine", "/oral/mine")) {
+                val rows = runCatching {
+                    withContext(Dispatchers.IO) { ZxAuth.get(path) }.optJSONArray("jobs")
+                }.getOrNull() ?: continue
+                for (i in 0 until rows.length()) {
+                    val row = rows.optJSONObject(i) ?: continue
+                    if (followSwap(row, view)) picked++
+                }
             }
             if (picked > 0) say(t(R.string.swap_pickedUp, picked))
         }
@@ -843,8 +885,17 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             to = row.optDouble("to", 0.0),
             char = row.optLong("char", 0L),
             scene = row.optLong("scene", 0L),
-            audio = row.optString("audio", "orig").ifBlank { "orig" },
+            audio = row.optString("audio", "orig").ifBlank {
+                row.optString("audioRef", "orig").ifBlank { "orig" }
+            },
             mode = row.optString("mode", "swap").ifBlank { "swap" },   // 去字幕接回来还写「去字幕中」
+            // 口播枪照台账回（12-22）：档/音路/确认稿/场景图/分辨率——接回来的重试⛔变成另一枪
+            tier = row.optString("tier", "basic").ifBlank { "basic" },
+            audioMode = row.optString("audioMode", "model").ifBlank { "model" },
+            promptText = row.optString("promptText", ""),
+            anchorId = row.optLong("anchor", 0L),
+            res = row.optString("res", "480").ifBlank { "480" },
+            lineText = row.optString("line", ""),
             // 无缝衔接照台账回（台账里 seam＝档位数字）：这一枪当时开了接上一段，重开抽屉/
             // 失败重试就还按开的原样再来，⛔把它悄悄退化成不接的一枪。
             seam = row.optInt("seam", 0) > 0,
@@ -855,7 +906,8 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                 // Already on that clip? The clip's own file says it (the platform's bytes went
                 // under swap-<job>.mp4), and the phone remembers landing it. Either is enough.
                 val onClip = view.clip(clipId)?.let { clip ->
-                    view.media.firstOrNull { it.id == clip.mediaId }?.path?.endsWith("swap-$job.mp4") == true
+                    view.media.firstOrNull { it.id == clip.mediaId }
+                        ?.path?.endsWith("${shotBase(request.mode)}-$job.mp4") == true
                 } == true
                 if (seenSwap(job, "landed") || onClip) return false
                 // It finished while the phone was shut: bring it back and put it in place, which
@@ -913,7 +965,11 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         swapLoops[clipId] = viewModelScope.launch {
             while (true) {
                 delay(SWAP_POLL_MS)
-                val answer = runCatching { withContext(Dispatchers.IO) { ZxAuth.get("/swap?job=$job") } }.getOrNull()
+                val answer = runCatching {
+                    withContext(Dispatchers.IO) {
+                        ZxAuth.get("/${shotBase(modeOf(clipId))}?job=$job")
+                    }
+                }.getOrNull()
                 if (answer != null) {
                     val status = answer.optString("status")
                     if (status == "done") {
@@ -955,7 +1011,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     /** The clip's own bytes back from the platform, then the clip pointed at them: one undo step. */
     private suspend fun landSwap(clipId: String, job: Long) {
         patchSwap(clipId) { it.copy(status = "pulling", progress = maxOf(it.progress, 95)) } ?: return
-        val file = File(app.mediaDir, "swap-$job.mp4")
+        val file = shotFile(clipId, job)
         val shot = _ui.value.swaps[clipId]
         // Bytes the phone already got (a download that was cut off by closing the app) are the
         // shot's own: put them on the clip, ⛔fetching the same file a second time - **while they
@@ -977,7 +1033,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                 if (_ui.value.swaps[clipId] == null) return          // 人把这枪撤了，收手
                 val bytes = runCatching {
                     withContext(Dispatchers.IO) {
-                        ZxAuth.download("/swap/file?job=$job", file) { done, total ->
+                        ZxAuth.download("/${shotBase(modeOf(clipId))}/file?job=$job", file) { done, total ->
                             patchSwap(clipId) { it.copy(fetched = done to total) }
                         }
                     }
@@ -1004,7 +1060,8 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                 }
                 if (attempt < 3) delay(1500L * attempt)               // 越试间隔越长，给网络喘气
             }
-            if (round == 1) lastWhy = refitAndRecheck(clipId, job) ?: lastWhy
+            // /swap/fit 只认换人枪（口播起枪时就对齐过，没有 fit 口）：oral 跳过这轮白问
+            if (round == 1 && modeOf(clipId) != "oral") lastWhy = refitAndRecheck(clipId, job) ?: lastWhy
         }
         failLand(clipId, lastWhy.ifBlank { t(R.string.swap_didNotWork) })
     }
@@ -1012,8 +1069,9 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     /** 自愈那一轮：让平台重新对齐这一格的时长（0 元 CPU），把新的 sha/字节拿回来。回人话或 null。 */
     private suspend fun refitAndRecheck(clipId: String, job: Long): String? {
         runCatching { withContext(Dispatchers.IO) { ZxAuth.post("/swap/fit?job=$job", JSONObject()) } }
-        val answer = runCatching { withContext(Dispatchers.IO) { ZxAuth.get("/swap?job=$job") } }.getOrNull()
-            ?: return t(R.string.swap_didNotWork)
+        val answer = runCatching {
+            withContext(Dispatchers.IO) { ZxAuth.get("/${shotBase(modeOf(clipId))}?job=$job") }
+        }.getOrNull() ?: return t(R.string.swap_didNotWork)
         when (answer.optString("status")) {
             "done" -> if (!answer.optBoolean("ready")) return t(R.string.swap_noFile)
             "failed", "missing" -> return answer.optString("err").ifBlank { t(R.string.swap_didNotWork) }
@@ -1056,8 +1114,13 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             // 先让平台把这一格的产物**对齐时长**再贴（12-19 口径：长了切、短了补定格，0 元 CPU，
             // ⛔重开一枪）。"贴不上"的真因就是产物比那一格短几帧（编辑器顶回 WindowPastSource）；
             // 新链在起枪时就对齐了，这一步对老枪才真干活，对新枪回 fitted=false（一次白问，不花钱）。
-            runCatching { withContext(Dispatchers.IO) { ZxAuth.post("/swap/fit?job=$job", JSONObject()) } }
-            val answer = runCatching { withContext(Dispatchers.IO) { ZxAuth.get("/swap?job=$job") } }.getOrNull()
+            // 口播链没有 fit 口（起枪时就按 ceil17 对齐过）：⛔拿 swap 的补救口去问
+            if (modeOf(clipId) != "oral") {
+                runCatching { withContext(Dispatchers.IO) { ZxAuth.post("/swap/fit?job=$job", JSONObject()) } }
+            }
+            val answer = runCatching {
+                withContext(Dispatchers.IO) { ZxAuth.get("/${shotBase(modeOf(clipId))}?job=$job") }
+            }.getOrNull()
             if (answer == null) return@launch failLand(clipId, t(R.string.swap_didNotWork))
             when (answer.optString("status")) {
                 "done" -> if (!answer.optBoolean("ready")) {
@@ -1149,10 +1212,10 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             // The person let this one go: it must not walk back in the next time the project
             // opens (the ledger does not know they dismissed it).
             markSwap(job, "gone")
-            File(app.mediaDir, "swap-$job.mp4.part").delete()
+            File(app.mediaDir, "${shotBase(modeOf(clipId))}-$job.mp4.part").delete()
             // Nothing on the timeline points at it any more - a shot that landed left this map
             // before the person dismissed it - so its bytes go with it instead of squatting.
-            File(app.mediaDir, "swap-$job.mp4").delete()
+            File(app.mediaDir, "${shotBase(modeOf(clipId))}-$job.mp4").delete()
         }
     }
 
