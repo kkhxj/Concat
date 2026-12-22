@@ -8,6 +8,7 @@ import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -29,6 +30,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
@@ -70,6 +73,7 @@ import java.net.URL
 import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -115,7 +119,28 @@ data class OralUi(
     val mineName: String = "",
     val minePath: String = "",
     val mineSha: String = "",
-    // -- 门口四盏灯（health：通道没配要按之前就说实话，⛔按了才知道） --
+    // -- 三步向导（12-22 v3：新台词 → 新画面 → 新视频） --
+    val step: Int = 1,
+    /** 这一格的原台词（认词表在格窗内拼；空＝还没认出来）。上限＝2×它的字数。 */
+    val nowLine: String = "",
+    val lineMax: Int = 0,
+    /** 试听＝平台异步 job（/voicejobs）：id 后面直接当 audio 开枪，秒数只存这儿⛔上界面。 */
+    val voiceBusy: Boolean = false,
+    val voiceJob: Long = 0,
+    val voiceSecs: Double = 0.0,
+    val voiceErr: String? = null,
+    val takePlaying: Boolean = false,
+    /** 表达（高级配置）：""/calm＝instruction 不传；custom＝人写的一句。进料，⛔提示词标准件。 */
+    val expr: String = "",
+    val custom: String = "",
+    /** 人物图（character_ref 只借脸）与当前选中；photo＝「＋你的图」传上来的行号。 */
+    val chars: List<ScenePic> = emptyList(),
+    val pickedChar: Long = 0,
+    val photo: Long = 0,
+    val photoBusy: Boolean = false,
+    val photoErr: String? = null,
+    /** 刚画出来的那张大图（anchor_out 行号；0＝还没生成）。 */
+    val bigShot: Long = 0,
     val canModel: Boolean = true,
     val canAud: Boolean = true,
     val canFlag: Boolean = true,
@@ -172,6 +197,9 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
             val hist = runCatching { io { get("/oral?$q") } }.getOrNull()
             val anc = runCatching { io { get("/oral/anchors") } }.getOrNull()
             val voi = runCatching { io { get("/voices") } }.getOrNull()
+            val span = window(clip)
+            val nowLine = joinLines(seg?.optJSONArray("lines"), span)
+            val charPairs = splitPics(anc?.optJSONArray("items"))
             // 重开抽屉先回上一枪的原样（台账兜着）：人和房那一课（12-20）不带第二遍。
             val back = job?.request
             if (back?.lineText?.isNotBlank() == true) linePreset = back.lineText
@@ -180,7 +208,11 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
                     loading = false,
                     wordsReady = seg?.optBoolean("ready", false) == true,
                     maxSec = seg?.optDouble("maxSec", 0.0) ?: 0.0,
-                    anchors = pics(anc?.optJSONArray("items")),
+                    chars = charPairs.first,
+                    pickedChar = charPairs.first.firstOrNull()?.id ?: 0L,
+                    anchors = charPairs.second,
+                    nowLine = nowLine,
+                    lineMax = if (nowLine.isNotBlank()) nowLine.length * 2 else 0,
                     anchorDefault = anc?.optLong("default", 0L) ?: 0L,
                     anchorCanMake = anc?.optBoolean("canMake", false) == true,
                     canModel = hist?.optBoolean("cmdConfigured", true) != false,
@@ -189,6 +221,9 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
                     canPrompt = hist?.optBoolean("promptCmdConfigured", true) != false,
                     voices = voices(voi),
                     promptText = back?.promptText.orEmpty().ifBlank { it.promptText },
+                    // 上一枪是向导打的（secs>0 才认）：干音行直接接回，⛔再花一次试听的钱
+                    voiceJob = if (back != null && back.secs > 0.0) back.audio.toLongOrNull() ?: 0L else 0L,
+                    voiceSecs = if (back != null && back.secs > 0.0) back.secs else 0.0,
                     prevJob = runCatching { io { findPrevJob(view, clip) } }.getOrDefault(0L),
                 )
             }
@@ -247,14 +282,23 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    /** 「改一张」：写一句话让平台重画一张场景图（通道没配它自己会说，⛔静默回旧图）。 */
-    fun regenAnchor(req: String, base: Long) {
+    /**
+     * 步2「生成」：一句要求（＋人物图／＋你的图／源片那一秒平台内部抽帧当构图底）→
+     * 平台画一张新场景图。通道没配它自己会说，⛔静默回旧图；抽帧⛔上界面（技术原理，后台用）。
+     */
+    fun regenAnchor(req: String, base: Long, view: ProjectView, clip: Clip) {
         val clean = req.trim()
         if (clean.isBlank() || _ui.value.anchorBusy) return
         _ui.update { it.copy(anchorBusy = true, anchorErr = null) }
         viewModelScope.launch {
+            val now = _ui.value
             val body = JSONObject().put("req", clean)
             if (base > 0) body.put("base", base)
+            if (now.pickedChar > 0) body.put("char", now.pickedChar)
+            if (now.photo > 0) body.put("photo", now.photo)
+            val who = identify(view, clip)
+            if (who.first > 0) body.put("video", who.first) else if (who.second.isNotBlank()) body.put("sha", who.second)
+            body.put("at", window(clip).first)
             val got = runCatching { io { post("/oral/anchor", body) } }.getOrElse { why ->
                 if (why is CancellationException) throw why
                 JSONObject().put("err", show(why))
@@ -268,6 +312,7 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
             _ui.update {
                 it.copy(
                     anchorBusy = false,
+                    bigShot = id,
                     anchors = if (id > 0) listOf(fresh) + it.anchors.filter { p -> p.id != id } else it.anchors,
                 )
             }
@@ -275,76 +320,120 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    /** 「我自己念」：从手机挑一条音频，落进缓存算好指纹（平台按内容认它）。 */
-    fun pickMine(uri: Uri) {
+    fun step(n: Int) = _ui.update { it.copy(step = n.coerceIn(1, 3)) }
+    fun setExpr(v: String) = _ui.update { it.copy(expr = v) }
+    fun setCustom(v: String) = _ui.update { it.copy(custom = v.take(200)) }
+    fun setChar(id: Long) {
+        _ui.update { it.copy(pickedChar = id) }
+        if (id > 0) thumb(id)
+    }
+
+    /** 表达 → TTS 的一句 instruction（进料档；平静/没选＝不传＝老行为）。 */
+    private fun instruction(): String = when (_ui.value.expr) {
+        "custom" -> _ui.value.custom.trim().take(200)
+        "happy" -> "用略高兴的语气念，咬字清晰"
+        "angry" -> "用略生气的语气念，咬字清晰"
+        "sad" -> "用略低落的语气念，咬字清晰"
+        "excited" -> "用略激动上扬的语气念，咬字清晰"
+        else -> ""
+    }
+
+    /** 步1 试听：POST /voicejobs → 轮询到 ready → 自动放。秒数进台账（secs），界面⛔露。 */
+    fun makeTake(voiceId: Long, line: String) {
+        val words = line.trim()
+        if (voiceId <= 0 || words.length < 2 || _ui.value.voiceBusy) return
+        rememberLine(words)
+        stopTake()
+        _ui.update { it.copy(voiceBusy = true, voiceErr = null, voiceJob = 0L, voiceSecs = 0.0) }
         viewModelScope.launch {
-            val app = getApplication<Application>()
-            val named = Uri.parse(uri.toString()).lastPathSegment
-                ?.filter { it.isLetterOrDigit() || it == '.' || it == '-' }?.take(48)?.ifBlank { "audio" } ?: "audio"
-            val target = File(app.cacheDir, "oral-voice-$named")
-            val ok = runCatching {
-                io {
-                    app.contentResolver.openInputStream(uri)?.use { input ->
-                        target.outputStream().use { input.copyTo(it, 1 shl 20) }
-                    } ?: error("open")
-                    true
-                }
-            }.getOrDefault(false)
-            if (!ok || !target.isFile || target.length() < 2048L) {
-                target.delete()
-                _ui.update { it.copy(error = text(R.string.oral_minePickFail)) }
+            val body = JSONObject().put("voiceId", voiceId).put("text", words)
+            instruction().takeIf { it.isNotBlank() }?.let { body.put("instruction", it) }
+            val made = runCatching { io { post("/voicejobs", body) } }.getOrElse { why ->
+                if (why is CancellationException) throw why
+                JSONObject().put("err", show(why))
+            }
+            val id = made.optLong("id", 0L)
+            if (id <= 0) {
+                _ui.update { it.copy(voiceBusy = false, voiceErr = made.optString("err").ifBlank { text(R.string.oral_auditionFail) }) }
                 return@launch
             }
-            val digest = runCatching { io { sha256(target) } }.getOrDefault("")
-            _ui.update {
-                it.copy(
-                    mineName = named, minePath = target.absolutePath, mineSha = digest,
-                    error = if (digest.isBlank()) text(R.string.oral_minePickFail) else null,
-                )
+            var d = made
+            var waited = 0
+            while (d.optString("status", "queued") != "ready" && d.optString("status") != "failed" && waited < 120) {
+                delay(1000)
+                waited++
+                d = runCatching { io { get("/voicejobs/$id") } }.getOrNull() ?: continue
             }
+            if (d.optString("url").isBlank() || d.optDouble("seconds", 0.0) <= 0.0) {
+                d = runCatching { io { get("/voicejobs/$id") } }.getOrDefault(d)
+            }
+            if (d.optString("status") != "ready" || d.optString("url").isBlank()) {
+                _ui.update { it.copy(voiceBusy = false, voiceErr = d.optString("err").ifBlank { text(R.string.oral_auditionFail) }) }
+                return@launch
+            }
+            _ui.update { it.copy(voiceBusy = false, voiceJob = id, voiceSecs = d.optDouble("seconds", 0.0)) }
+            playTake(d.optString("url"), id)
         }
     }
 
-    /** 试听一条嗓子（跟 AI配音同一个放法；再点一次停，放完自己停）。 */
-    fun audition(v: OralVoice) {
-        val stopped = _ui.value.playingVoice == v.id
+    /** 放刚配好的干音（放完/出错自己灭灯）。 */
+    private suspend fun playTake(url: String, id: Long) {
+        val app = getApplication<Application>()
+        val file = runCatching {
+            io { val dst = File(app.cacheDir, "oral-take-$id.m4a"); ZxAuth.download(url, dst); dst }
+        }.getOrNull() ?: return
+        _ui.update { it.copy(takePlaying = true) }
+        runCatching {
+            MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build(),
+                )
+                setOnCompletionListener { _ -> _ui.update { it.copy(takePlaying = false) } }
+                setOnErrorListener { _, _, _ -> _ui.update { it.copy(takePlaying = false) }; true }
+                setDataSource(file.absolutePath)
+                prepare()
+                start()
+            }
+        }.onSuccess { player = it }
+            .onFailure { _ui.update { it.copy(takePlaying = false) } }
+    }
+
+    fun stopTake() {
         player?.let { runCatching { if (it.isPlaying) it.stop() }; it.release() }
         player = null
-        _ui.update { it.copy(playingVoice = 0) }
-        if (stopped) return
-        if (v.previewUrl.isBlank()) {
-            _ui.update { it.copy(error = text(R.string.oral_voiceNoSample)) }
-            return
-        }
-        val app = getApplication<Application>()
-        _ui.update { it.copy(playingVoice = v.id, error = null) }
+        _ui.update { it.copy(takePlaying = false) }
+    }
+
+    /** 「＋你的图」：手机照片 → /oral/photo（multipart）→ user_photo 行。传完就近用（平台小时闸收字节）。 */
+    fun pickPhoto(uri: Uri) {
+        if (_ui.value.photoBusy) return
+        _ui.update { it.copy(photoBusy = true, photoErr = null) }
         viewModelScope.launch {
-            val file = runCatching {
-                io {
-                    val dst = File(app.cacheDir, "oral-voice-${v.id}.m4a")
-                    ZxAuth.download(v.previewUrl, dst)
-                    dst
-                }
-            }.getOrElse {
-                _ui.update { it.copy(playingVoice = 0, error = text(R.string.oral_voiceNoSample)) }
+            val app = getApplication<Application>()
+            val raw = runCatching { io { app.contentResolver.openInputStream(uri)?.use { it.readBytes() } } }.getOrNull()
+            val bytes = raw ?: ByteArray(0)
+            if (bytes.size < 512) {
+                _ui.update { it.copy(photoBusy = false, photoErr = text(R.string.oral_charAddFail)) }
                 return@launch
             }
-            runCatching {
-                MediaPlayer().apply {
-                    setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build(),
-                    )
-                    setOnCompletionListener { _ -> _ui.update { it.copy(playingVoice = 0) } }
-                    setOnErrorListener { _, _, _ -> _ui.update { it.copy(playingVoice = 0) }; true }
-                    setDataSource(file.absolutePath)
-                    prepare()
-                    start()
-                }
-            }.onSuccess { player = it }
-                .onFailure { _ui.update { it.copy(playingVoice = 0, error = text(R.string.oral_voiceNoSample)) } }
+            val tail = Uri.parse(uri.toString()).lastPathSegment?.substringAfterLast('.', "jpg")?.lowercase()
+            val ext = if (tail in listOf("jpg", "jpeg", "png", "webp")) tail else "jpg"
+            val got = runCatching { io { postMultipart("/oral/photo", "file", "photo.$ext", bytes) } }.getOrElse { why ->
+                if (why is CancellationException) throw why
+                JSONObject().put("err", show(why))
+            }
+            val id = got.optLong("asset", 0L)
+            _ui.update {
+                it.copy(
+                    photoBusy = false,
+                    photo = if (got.optBoolean("ok", false)) id else it.photo,
+                    photoErr = if (got.optBoolean("ok", false)) null
+                        else got.optString("err").ifBlank { text(R.string.oral_charAddFail) },
+                )
+            }
         }
     }
 
@@ -394,6 +483,35 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun query(id: Long, digest: String): String = if (id > 0) "video=$id" else "sha=$digest"
 
+    /** 认词表的行落在这格窗内的拼成「这一格原台词」（步1 小字；⛔把秒摆上界面）。 */
+    private fun joinLines(arr: org.json.JSONArray?, span: Pair<Double, Double>): String {
+        if (arr == null) return ""
+        val sb = StringBuilder()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val a = o.optDouble("a", -1.0)
+            val b = o.optDouble("b", a)
+            if (a < 0.0 || b < span.first || a > span.second) continue
+            sb.append(o.optString("t"))
+        }
+        return sb.toString().trim()
+    }
+
+    /** /oral/anchors 的混单 →（人物图 character_ref，场景图其余）；user_photo 平台侧本就不进清单。 */
+    private fun splitPics(arr: org.json.JSONArray?): Pair<List<ScenePic>, List<ScenePic>> {
+        val cs = ArrayList<ScenePic>()
+        val ss = ArrayList<ScenePic>()
+        if (arr == null) return cs to ss
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optLong("id", 0L)
+            if (id <= 0) continue
+            val pic = ScenePic(id, o.optString("name").ifBlank { "#$id" })
+            if (o.optString("kind") == "character_ref") cs += pic else ss += pic
+        }
+        return cs to ss
+    }
+
     /** The span this clip reads of its file, in the file's own seconds. */
     fun window(clip: Clip): Pair<Double, Double> {
         val rate = clip.speed.coerceAtLeast(1e-6)
@@ -421,26 +539,20 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     /**
-     * 执行：整张确认稿+三选装进 [SwapRequest]（mode=oral），交回项目的枪机器——
-     * 抽屉即点即收，进度长在这一格上（同换人换背景那套）。稿子没块标签＝⛔起枪。
+     * 步3「开始生成」：确认稿＋干音行（voice_jobs id 走认法二）＋secs 装进 [SwapRequest]
+     * （mode=oral、audioMode=tts）交回项目的枪机器——抽屉即点即收，进度长在这一格上。
+     * 台本没块标签／干音没就绪＝⛔起枪（⛔让人点一枪必败的枪）。
      */
-    fun send(model: EditorViewModel, view: ProjectView, clip: Clip, tier: String, audioMode: String,
-             res: String, seam: Boolean, prev: Long, anchor: Long, line: String, prompt: String, voice: Long,
-             clipVoice: String = "") {
+    fun send(model: EditorViewModel, view: ProjectView, clip: Clip, tier: String, res: String,
+             anchor: Long, line: String, prompt: String) {
         val now = _ui.value
         val body = prompt.trim()
         if (body.length < 60 || !body.contains("【台词】") || !body.contains("【台词-动作卡点】")) {
-            _ui.update { it.copy(error = text(R.string.oral_needCard)) }
+            _ui.update { it.copy(error = text(R.string.oral_scriptFail)) }
             return
         }
-        val sound0 = when (audioMode) {
-            "tts" -> if (voice > 0) voice.toString() else ""
-            "mine" -> now.mineSha
-            "clip" -> if (clipVoice.isNotBlank()) "clip-pending" else ""   // 真身（sha）在协程里现算
-            else -> ""
-        }
-        if (audioMode != "model" && sound0.isBlank()) {
-            _ui.update { it.copy(error = text(R.string.oral_pickVoice)) }
+        if (now.voiceJob <= 0L) {
+            _ui.update { it.copy(error = text(R.string.oral_needVoiceFirst)) }
             return
         }
         val f = file(view, clip) ?: run {
@@ -456,29 +568,6 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
                 _ui.update { it.copy(sending = false, error = text(R.string.oral_missing)) }
                 return@launch
             }
-            // 12-22「选已配音的素材，不是重新走 TTS」+「裁剪是无效的，选的还是原始的」的根治：
-            // 选中那一格按**内容**交（sha——口播档数字 id 会撞别人的 voice_jobs 行，见 zx.15 注释），
-            // 并把那一格**自己的源秒窗**一起交（audioFrom/audioTo）。字节没进过表照样走补行老路。
-            var sound = sound0
-            var soundPath = if (audioMode == "mine") now.minePath else ""
-            var winFrom = 0.0
-            var winTo = 0.0
-            if (audioMode == "clip") {
-                val other = view.clip(clipVoice)
-                val of = other?.let { file(view, it) }
-                if (of == null) {
-                    _ui.update { it.copy(sending = false, error = text(R.string.oral_clipGone)) }
-                    return@launch
-                }
-                val digest = runCatching { io { sha256(of) } }.getOrDefault("")
-                if (digest.isBlank()) {
-                    _ui.update { it.copy(sending = false, error = text(R.string.swap_missing)) }
-                    return@launch
-                }
-                sound = digest
-                soundPath = of.absolutePath
-                other?.let { winFrom = window(it).first; winTo = window(it).second }
-            }
             model.swap(
                 SwapRequest(
                     clipId = clip.id,
@@ -486,22 +575,16 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
                     sha = who.second,
                     from = span.first,
                     to = span.second,
-                    // 自己念：本机那条音频由 model.swap 按 sha 补行进表，抽屉⛔等它
-                    audio = sound,
-                    audioPath = soundPath,
-                    audioFrom = winFrom,
-                    audioTo = winTo,
-                    audioClip = if (audioMode == "clip") clipVoice else "",
+                    audio = now.voiceJob.toString(),
+                    audioMode = "tts",
                     path = f.absolutePath,
                     mode = "oral",
                     tier = tier,
-                    audioMode = audioMode,
                     promptText = body,
                     anchorId = anchor,
                     res = res,
                     lineText = line.trim(),
-                    seam = seam && prev > 0L,
-                    prev = prev,
+                    secs = now.voiceSecs,
                 ),
             )
             _ui.update { it.copy(sending = false) }
@@ -518,18 +601,6 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
     override fun onCleared() {
         stop()
         super.onCleared()
-    }
-
-    private fun pics(array: JSONArray?): List<ScenePic> {
-        if (array == null) return emptyList()
-        val out = ArrayList<ScenePic>(array.length())
-        for (i in 0 until array.length()) {
-            val o = array.optJSONObject(i) ?: continue
-            val id = o.optLong("id", 0L)
-            if (id <= 0) continue
-            out += ScenePic(id, o.optString("name").ifBlank { "#$id" })
-        }
-        return out
     }
 
     private fun voices(o: JSONObject?): List<OralVoice> {
@@ -587,6 +658,31 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    private fun postMultipart(path: String, field: String, fname: String, bytes: ByteArray): JSONObject {
+        val boundary = "----zxoral" + System.currentTimeMillis()
+        val link = open("POST", path)
+        try {
+            link.doOutput = true
+            link.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+            val head = ("--$boundary\r\nContent-Disposition: form-data; name=\"$field\"; filename=\"$fname\"\r\n" +
+                "Content-Type: application/octet-stream\r\n\r\n").toByteArray()
+            val tail = "\r\n--$boundary--\r\n".toByteArray()
+            link.outputStream.use { out ->
+                out.write(head)
+                out.write(bytes)
+                out.write(tail)
+                out.flush()
+            }
+            val code = link.responseCode
+            val text = (if (code in 200..299) link.inputStream else link.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
+            if (code == 401) signedOut()
+            if (code !in 200..299) throw IllegalStateException("$code ${reject(text)}")
+            return JSONObject(text.ifBlank { "{}" })
+        } finally {
+            link.disconnect()
+        }
+    }
+
     private fun sha256(f: File): String {
         val d = MessageDigest.getInstance("SHA-256")
         f.inputStream().use { input ->
@@ -629,32 +725,39 @@ fun OralSheet(vm: OralSheetViewModel, model: EditorViewModel, view: ProjectView,
         vm.detach()
         onDismiss()
     }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        uri?.let { vm.pickMine(it) }
-    }
     val span = vm.window(clip)
     var line by remember(clip.id) { mutableStateOf(job?.request?.lineText.orEmpty().ifBlank { vm.preset() }) }
     var tier by remember(clip.id) { mutableStateOf(job?.request?.tier.orEmpty().ifBlank { "basic" }) }
-    var audioMode by remember(clip.id) { mutableStateOf(job?.request?.audioMode.orEmpty().ifBlank { "model" }) }
     var res by remember(clip.id) { mutableStateOf(job?.request?.res.orEmpty().ifBlank { "480" }) }
     var anchor by remember(clip.id) { mutableLongStateOf(job?.request?.anchorId ?: 0L) }
-    var seam by remember(clip.id) { mutableStateOf(job?.request?.seam ?: false) }
-    var voice by remember(clip.id) { mutableLongStateOf(job?.request?.audio?.toLongOrNull() ?: 0L) }
-    // 12-22「从时间轴选已配音的素材」：选中的那一格（重开抽屉回显 + 原样再打都拿它）
-    var clipVoice by remember(clip.id) { mutableStateOf(job?.request?.audioClip.orEmpty()) }
+    var voice by remember(clip.id) { mutableLongStateOf(0L) }
     var req by remember { mutableStateOf("") }
     // 确认稿人改过就以改的为准（开枪传的就是这一份全文）
     var draft by remember { mutableStateOf(job?.request?.promptText.orEmpty()) }
     LaunchedEffect(ui.promptText) { if (ui.promptText.isNotBlank()) draft = ui.promptText }
+    // 向导的展开态（都是看完即收的小机关，⛔占屏）
+    var adv by remember { mutableStateOf(false) }
+    var scriptOpen by remember { mutableStateOf(false) }
+    var charOpen by remember(clip.id) { mutableStateOf(false) }
+    var voiceOpen by remember { mutableStateOf(false) }
+    var tierOpen by remember { mutableStateOf(false) }
+    var resOpen by remember { mutableStateOf(false) }
+    var nowOpen by remember(clip.id) { mutableStateOf(false) }
+    var bigFull by remember(clip.id) { mutableStateOf(false) }
+    val photoPick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        uri?.let { vm.pickPhoto(it) }
+    }
+    // 进步2＝后台静默写台本（⛔进度条占屏；失败到步3 里给人重试的钮）
+    LaunchedEffect(ui.step) {
+        if (ui.step == 2 && ui.promptText.isBlank() && !ui.promptBusy && ui.canPrompt && line.trim().length >= 2) {
+            vm.writePrompt(view, clip, line, tier, if (anchor > 0) anchor else ui.anchorDefault, false)
+        }
+    }
     ToolPanel(stringResource(R.string.oral_title), onClose = close, scroll = false, padding = PaddingValues(0.dp)) {
         Column(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(
-                stringResource(R.string.oral_hint, "%.2f".format(span.first), "%.2f".format(span.second)),
-                color = Palette.muted, fontSize = 11.sp,
-            )
             when {
                 !ui.signedIn -> Text(stringResource(R.string.swap_signedOut), color = ConcatColors.warn, fontSize = 12.sp)
                 ui.loading -> JobProgress(stringResource(R.string.swap_loading), 0f)
@@ -704,238 +807,328 @@ fun OralSheet(vm: OralSheetViewModel, model: EditorViewModel, view: ProjectView,
                 }
             }
             if (ui.signedIn && job == null) {
-                // ── 块1 场景图（人景融合参考帧；没挑＝用平台那张默认的） ──
-                SectionLabel(stringResource(R.string.oral_scene))
-                PicRowLite(
-                    pics = listOf(ScenePic(0, stringResource(R.string.oral_sceneDefault))) + ui.anchors,
-                    selected = anchor,
-                    thumbs = ui.pics,
-                    onLoad = vm::thumb,
-                    onPick = { anchor = it },
-                )
-                OutlinedTextField(
-                    value = req,
-                    onValueChange = { req = it },
-                    label = { Text(stringResource(R.string.oral_sceneReq)) },
-                    modifier = Modifier.fillMaxWidth(),
-                    maxLines = 2,
-                    enabled = ui.anchorCanMake && !ui.anchorBusy,
-                )
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { vm.regenAnchor(req, if (anchor > 0) anchor else ui.anchorDefault) },
-                        enabled = ui.anchorCanMake && !ui.anchorBusy && req.isNotBlank(),
-                    ) { Text(stringResource(if (ui.anchorBusy) R.string.oral_sceneMaking else R.string.oral_sceneMake)) }
-                    if (!ui.anchorCanMake && !ui.loading) {
-                        Text(stringResource(R.string.oral_sceneNoChannel), color = Palette.muted, fontSize = 11.sp, modifier = Modifier.weight(1f))
-                    } else Spacer(Modifier.width(1.dp))
-                }
-                ui.anchorErr?.let { Text(it, color = ConcatColors.warn, fontSize = 12.sp) }
-                // ── 块2 提示词：写卡 → 出卡逐条看 → 全文可改 ──
-                SectionLabel(stringResource(R.string.oral_prompt))
-                OutlinedTextField(
-                    value = line,
-                    onValueChange = { line = it },
-                    label = { Text(stringResource(R.string.oral_line)) },
-                    placeholder = { Text(stringResource(R.string.oral_lineHint), color = Palette.muted, fontSize = 11.sp) },
-                    modifier = Modifier.fillMaxWidth(),
-                    maxLines = 4,
-                    enabled = !ui.promptBusy,
-                )
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { vm.writePrompt(view, clip, line, tier, anchor, false) },
-                        enabled = !ui.promptBusy && line.isNotBlank() && ui.canPrompt,
-                    ) { Text(stringResource(if (ui.promptBusy) R.string.oral_promptWriting else R.string.oral_promptWrite)) }
-                    if (ui.promptText.isNotBlank()) {
-                        OutlinedButton(
-                            onClick = { vm.writePrompt(view, clip, line, tier, anchor, true) },
-                            enabled = !ui.promptBusy && ui.canPrompt,
-                        ) { Text(stringResource(R.string.oral_promptAgain)) }
-                    }
-                }
-                if (ui.promptBusy) {
-                    LinearProgressIndicator(Modifier.fillMaxWidth())
-                    Text(stringResource(R.string.oral_promptWritingNote), color = Palette.muted, fontSize = 11.sp)
-                }
-                ui.promptErr?.let { Text(it, color = ConcatColors.warn, fontSize = 12.sp) }
-                if (ui.cards.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        for ((idx, c) in ui.cards.withIndex()) {
-                            Text("${idx + 1}. 「${c.say}」— ${c.act}", fontSize = 11.sp, color = Palette.text)
-                        }
-                    }
-                }
-                for (w in ui.warnings) Text(w, color = ConcatColors.warn, fontSize = 11.sp)
-                if (draft.isNotBlank()) {
-                    OutlinedTextField(
-                        value = draft,
-                        onValueChange = { draft = it },
-                        label = { Text(stringResource(R.string.oral_draft)) },
-                        modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp),
-                        maxLines = 24,
-                        textStyle = TextStyle(fontSize = 11.sp, lineHeight = 15.sp),
-                    )
-                }
-                // ── 块3 声音三选（并存；档位冲突由平台门口顶回，手机⛔替人猜） ──
-                SectionLabel(stringResource(R.string.oral_audio))
-                ChoiceChips(
-                    options = listOf("model", "tts", "mine", "clip"),
-                    selected = audioMode,
-                    label = {
-                        stringResource(
-                            when (it) {
-                                "tts" -> R.string.oral_audioTts
-                                "mine" -> R.string.oral_audioMine
-                                "clip" -> R.string.oral_audioClip
-                                else -> R.string.oral_audioModel
-                            },
-                        )
-                    },
-                    onSelect = { audioMode = it },
-                )
-                when (audioMode) {
-                    "model" -> if (!ui.canModel) Text(stringResource(R.string.oral_channelOff), color = ConcatColors.warn, fontSize = 11.sp)
-                    "tts" -> {
-                        if (ui.voices.isEmpty()) {
-                            Text(stringResource(R.string.oral_noVoices), color = Palette.muted, fontSize = 11.sp)
+                // ── 三步：新台词 → 新画面 → 新视频（chip 只能往回点，往前靠下面的钮） ──
+                StepBar(ui.step) { if (it < ui.step) vm.step(it) }
+                when (ui.step) {
+                    1 -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        // 原台词弱化一行小字（点开看全）；新台词才是这一步的主角
+                        Text(stringResource(R.string.oral_nowLine), color = Palette.muted, fontSize = 10.sp)
+                        if (ui.nowLine.isBlank()) {
+                            Text(stringResource(R.string.oral_nowLineNone), color = Palette.muted, fontSize = 11.sp)
                         } else {
+                            Text(
+                                ui.nowLine, color = Palette.text, fontSize = 11.sp,
+                                maxLines = if (nowOpen) 12 else 1, overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.clickable { nowOpen = !nowOpen },
+                            )
+                        }
+                        val over = ui.lineMax > 0 && line.trim().length > ui.lineMax
+                        OutlinedTextField(
+                            value = line,
+                            onValueChange = { line = it },
+                            label = { Text(stringResource(R.string.oral_line)) },
+                            placeholder = { Text(stringResource(R.string.oral_lineHint), color = Palette.muted, fontSize = 11.sp) },
+                            modifier = Modifier.fillMaxWidth(),
+                            maxLines = 3,
+                        )
+                        if (ui.lineMax > 0) {
+                            Text(
+                                stringResource(R.string.oral_lineCount, line.trim().length, ui.lineMax),
+                                fontSize = 11.sp, color = if (over) ConcatColors.warn else Palette.muted,
+                            )
+                        }
+                        if (over) {
+                            Text(stringResource(R.string.oral_lineTooLong, line.trim().length, ui.lineMax),
+                                color = ConcatColors.warn, fontSize = 11.sp)
+                        }
+                        SectionLabel(stringResource(R.string.oral_voiceRow))
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box {
+                                OutlinedButton(onClick = { voiceOpen = true }, enabled = ui.voices.isNotEmpty()) {
+                                    Text(
+                                        ui.voices.firstOrNull { it.id == voice }?.name
+                                            ?: stringResource(R.string.oral_pickVoiceDrop),
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                DropdownMenu(expanded = voiceOpen, onDismissRequest = { voiceOpen = false }) {
+                                    for (vv in ui.voices) {
+                                        DropdownMenuItem(
+                                            text = { Text(vv.name, fontSize = 13.sp, color = Palette.text) },
+                                            onClick = { voice = vv.id; voiceOpen = false },
+                                        )
+                                    }
+                                }
+                            }
+                            Button(
+                                onClick = { if (ui.takePlaying) vm.stopTake() else vm.makeTake(voice, line) },
+                                enabled = voice > 0L && line.trim().length >= 2 && !ui.voiceBusy && ui.canAud,
+                            ) { Text(stringResource(if (ui.voiceBusy) R.string.oral_auditioning else R.string.oral_audition)) }
+                        }
+                        if (ui.voices.isEmpty() && !ui.loading) {
+                            Text(stringResource(R.string.oral_noVoices), color = Palette.muted, fontSize = 11.sp)
+                        }
+                        if (!ui.canAud) Text(stringResource(R.string.oral_channelAudOff), color = ConcatColors.warn, fontSize = 11.sp)
+                        ui.voiceErr?.let { Text(it, color = ConcatColors.warn, fontSize = 12.sp) }
+                        if (!ui.voiceBusy && ui.voiceJob > 0L) {
+                            Text(stringResource(R.string.oral_voiceReady), color = ConcatColors.accent, fontSize = 11.sp)
+                        }
+                        // ⚙ 高级配置：表达 → TTS instruction（平静＝不传）
+                        OutlinedButton(onClick = { adv = !adv }) {
+                            Text(stringResource(R.string.oral_adv) + " · " + stringResource(exprRes(ui.expr)))
+                        }
+                        if (adv) {
+                            Text(stringResource(R.string.oral_expr), color = Palette.muted, fontSize = 10.sp)
                             Row(
                                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                for (v in ui.voices) {
+                                for (k in listOf("", "happy", "angry", "sad", "excited", "custom")) {
                                     FilterChip(
-                                        selected = v.id == voice,
-                                        onClick = { voice = v.id; vm.audition(v) },
-                                        label = { Text(v.name, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                        selected = ui.expr == k,
+                                        onClick = { vm.setExpr(k) },
+                                        label = { Text(stringResource(exprRes(k)), fontSize = 12.sp) },
                                     )
                                 }
                             }
+                            if (ui.expr == "custom") {
+                                OutlinedTextField(
+                                    value = ui.custom,
+                                    onValueChange = vm::setCustom,
+                                    label = { Text(stringResource(R.string.oral_exprCustomHint), color = Palette.muted, fontSize = 11.sp) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    maxLines = 2,
+                                )
+                            }
                         }
-                        if (!ui.canAud) Text(stringResource(R.string.oral_channelAudOff), color = ConcatColors.warn, fontSize = 11.sp)
+                        if (ui.maxSec > 0 && span.second - span.first > ui.maxSec) {
+                            Text(stringResource(R.string.oral_tooLong, "%.0f".format(ui.maxSec)), color = ConcatColors.warn, fontSize = 12.sp)
+                        }
                     }
-                    "clip" -> {
-                        // 12-22 人令「从时间轴上选已经配好的，不是重新走 TTS」：摆本条时间轴上
-                        // 其它带声的格子（配音件优先、视频件其次），拿它**自己的裁剪窗**去取声。
-                        val cands = view.clips.filter {
-                            it.id != clip.id && (it.kind == ClipKind.Audio || it.kind == ClipKind.Video)
-                        }.sortedBy { if (it.kind == ClipKind.Audio) 0 else 1 }
-                        if (cands.isEmpty()) {
-                            Text(stringResource(R.string.oral_clipNone), color = Palette.muted, fontSize = 11.sp)
-                        } else {
-                            Row(
-                                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    2 -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        // 两张小图进（人物图可换可加，「＋你的图」可选），一句要求，一张大图出
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(
+                                Modifier.size(64.dp).clip(RoundedCornerShape(10.dp)).background(Palette.surface)
+                                    .border(1.dp, ConcatColors.line, RoundedCornerShape(10.dp)),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                for (c in cands.take(6)) {
-                                    val chosen = clipVoice == c.id
-                                    FilterChip(
-                                        selected = chosen,
-                                        onClick = { clipVoice = if (chosen) "" else c.id },
-                                        label = {
-                                            val w = vm.window(c)
+                                val face = ui.pics[ui.pickedChar]
+                                if (face != null) {
+                                    Image(face, contentDescription = stringResource(R.string.oral_charImg),
+                                        modifier = Modifier.fillMaxWidth(), contentScale = ContentScale.Crop)
+                                } else {
+                                    Text(stringResource(R.string.oral_charImg), fontSize = 10.sp, color = Palette.muted, maxLines = 2)
+                                }
+                            }
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedButton(onClick = { charOpen = !charOpen }, enabled = ui.chars.isNotEmpty()) {
+                                    Text(stringResource(R.string.oral_charPick))
+                                }
+                                OutlinedButton(
+                                    onClick = { photoPick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                                    enabled = !ui.photoBusy,
+                                ) {
+                                    Text((if (ui.photo > 0L) "✓ " else "") + stringResource(R.string.oral_charAdd))
+                                }
+                            }
+                        }
+                        if (charOpen) {
+                            PicRowLite(ui.chars, ui.pickedChar, ui.pics, vm::thumb, vm::setChar)
+                        }
+                        Text(stringResource(R.string.oral_charNote), color = Palette.muted, fontSize = 10.sp)
+                        ui.photoErr?.let { Text(it, color = ConcatColors.warn, fontSize = 12.sp) }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = req,
+                                onValueChange = { req = it },
+                                label = { Text(stringResource(R.string.oral_newReq)) },
+                                modifier = Modifier.weight(1f),
+                                maxLines = 2,
+                                enabled = ui.anchorCanMake && !ui.anchorBusy,
+                            )
+                            Button(
+                                onClick = {
+                                    vm.regenAnchor(req, if (ui.bigShot > 0) ui.bigShot else if (anchor > 0) anchor else ui.anchorDefault, view, clip)
+                                },
+                                enabled = ui.anchorCanMake && !ui.anchorBusy && req.isNotBlank() && ui.pickedChar > 0L,
+                            ) { Text(stringResource(if (ui.anchorBusy) R.string.oral_makingBig else R.string.oral_makeBig)) }
+                        }
+                        if (!ui.anchorCanMake && !ui.loading) {
+                            Text(stringResource(R.string.oral_sceneNoChannel), color = Palette.muted, fontSize = 11.sp)
+                        }
+                        ui.anchorErr?.let { Text(it, color = ConcatColors.warn, fontSize = 12.sp) }
+                        if (ui.bigShot > 0L) {
+                            val big = ui.pics[ui.bigShot]
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Box(
+                                    Modifier.fillMaxWidth().heightIn(max = if (bigFull) 460.dp else 220.dp)
+                                        .clip(RoundedCornerShape(12.dp)).background(Palette.surface)
+                                        .clickable { bigFull = !bigFull },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    when {
+                                        big != null -> Image(big, contentDescription = stringResource(R.string.oral_bigImg),
+                                            modifier = Modifier.fillMaxWidth(), contentScale = ContentScale.Fit)
+                                        ui.anchorBusy -> LinearProgressIndicator(Modifier.size(28.dp))
+                                        else -> Text("…", color = Palette.muted, fontSize = 14.sp)
+                                    }
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(onClick = { anchor = ui.bigShot; vm.step(3) }) {
+                                        Text(stringResource(R.string.oral_useThis))
+                                    }
+                                    OutlinedButton(
+                                        onClick = { vm.regenAnchor(req, ui.bigShot, view, clip) },
+                                        enabled = !ui.anchorBusy && req.isNotBlank(),
+                                    ) { Text(stringResource(R.string.oral_redoOne)) }
+                                    Text(stringResource(R.string.oral_tapBig), fontSize = 11.sp, color = Palette.muted)
+                                }
+                            }
+                        } else if (!ui.anchorBusy) {
+                            Text(stringResource(R.string.oral_skipScene), color = Palette.muted, fontSize = 11.sp)
+                        }
+                    }
+                    else -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        // 档次＋画质＝下拉（以后接的模型多也只是下拉多一行）；旗舰版没开就置灰
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box {
+                                OutlinedButton(onClick = { tierOpen = true }) {
+                                    Text(stringResource(if (tier == "flag") R.string.oral_tierFlag else R.string.oral_tierBasic), fontSize = 13.sp)
+                                }
+                                DropdownMenu(expanded = tierOpen, onDismissRequest = { tierOpen = false }) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.oral_tierBasic) + " · " + stringResource(R.string.oral_tierBasicNote), fontSize = 12.sp, color = Palette.text) },
+                                        onClick = { tier = "basic"; tierOpen = false },
+                                    )
+                                    DropdownMenuItem(
+                                        enabled = ui.canFlag,
+                                        text = {
                                             Text(
-                                                (c.name.ifBlank { stringResource(R.string.oral_clipFallback) }) +
-                                                    " · %.1f-%.1fs".format(w.first, w.second),
-                                                maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.sp,
+                                                stringResource(R.string.oral_tierFlag) + " · " +
+                                                    stringResource(if (ui.canFlag) R.string.oral_tierFlagNote else R.string.oral_tierFlagOff),
+                                                fontSize = 12.sp, color = if (ui.canFlag) Palette.text else Palette.muted,
                                             )
                                         },
+                                        onClick = { if (ui.canFlag) { tier = "flag"; tierOpen = false } },
                                     )
                                 }
                             }
-                            Text(stringResource(R.string.oral_clipNote), color = Palette.muted, fontSize = 11.sp)
-                        }
-                        if (!ui.canAud) Text(stringResource(R.string.oral_channelAudOff), color = ConcatColors.warn, fontSize = 11.sp)
-                    }
-                    else -> {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = { picker.launch("audio/*") }) {
-                                Text(stringResource(if (ui.mineSha.isNotBlank()) R.string.oral_mineAgain else R.string.oral_minePick))
+                            Box {
+                                OutlinedButton(onClick = { resOpen = true }) {
+                                    Text(stringResource(R.string.oral_resN, res), fontSize = 13.sp)
+                                }
+                                DropdownMenu(expanded = resOpen, onDismissRequest = { resOpen = false }) {
+                                    for (r in listOf("480", "720", "1080")) {
+                                        DropdownMenuItem(
+                                            text = { Text(stringResource(R.string.oral_resN, r), fontSize = 12.sp, color = Palette.text) },
+                                            onClick = { res = r; resOpen = false },
+                                        )
+                                    }
+                                }
                             }
-                            if (ui.mineName.isNotBlank()) {
-                                Text(ui.mineName, fontSize = 11.sp, color = Palette.accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        // 📝 台本：系统写好（进步2 已在后台写），点开可看可改；失败这儿给人重试
+                        OutlinedButton(onClick = { scriptOpen = !scriptOpen }) { Text("📝 " + stringResource(R.string.oral_script)) }
+                        if (ui.promptBusy) {
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                            Text(stringResource(R.string.oral_promptWritingNote), color = Palette.muted, fontSize = 11.sp)
+                        }
+                        ui.promptErr?.let {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(it, color = ConcatColors.warn, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                OutlinedButton(
+                                    onClick = { vm.writePrompt(view, clip, line, tier, if (anchor > 0) anchor else ui.anchorDefault, true) },
+                                    enabled = !ui.promptBusy,
+                                ) { Text(stringResource(R.string.oral_retryScript)) }
                             }
                         }
-                        if (ui.mineSha.isBlank()) {
-                            Text(stringResource(R.string.oral_mineHint), color = Palette.muted, fontSize = 11.sp)
+                        for (w in ui.warnings) Text(w, color = ConcatColors.warn, fontSize = 11.sp)
+                        if (scriptOpen && draft.isNotBlank()) {
+                            OutlinedTextField(
+                                value = draft,
+                                onValueChange = { draft = it },
+                                label = { Text(stringResource(R.string.oral_draft)) },
+                                modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp),
+                                maxLines = 24,
+                                textStyle = TextStyle(fontSize = 11.sp, lineHeight = 15.sp),
+                            )
+                        } else if (!ui.promptBusy && draft.isNotBlank()) {
+                            Text(stringResource(R.string.oral_scriptNote), color = Palette.muted, fontSize = 11.sp)
                         }
-                        if (!ui.canAud) Text(stringResource(R.string.oral_channelAudOff), color = ConcatColors.warn, fontSize = 11.sp)
-                    }
-                }
-                // ── 档位 + 分辨率 + 无缝 ──
-                SectionLabel(stringResource(R.string.oral_tier))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("basic", "flag").forEach { t ->
-                        val picked = tier == t
-                        Column(
-                            Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Palette.surface)
-                                .border(if (picked) 2.dp else 1.dp, if (picked) ConcatColors.accent else ConcatColors.line, RoundedCornerShape(10.dp))
-                                .clickable { tier = t }
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(
-                                stringResource(if (t == "flag") R.string.oral_tierFlag else R.string.oral_tierBasic),
-                                fontSize = 12.sp, color = if (picked) ConcatColors.accent else Palette.text,
-                            )
-                            Text(
-                                stringResource(if (t == "flag") R.string.oral_tierFlagNote else R.string.oral_tierBasicNote),
-                                fontSize = 10.sp, color = Palette.muted,
-                            )
+                        Button(
+                            onClick = {
+                                vm.send(model, view, clip, tier, res, if (anchor > 0) anchor else ui.anchorDefault, line, draft)
+                                close()
+                            },
+                            enabled = ui.signedIn && !ui.sending && job == null && ui.voiceJob > 0L && draft.isNotBlank(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(stringResource(if (ui.sending) R.string.swap_sending else R.string.oral_go)) }
+                        if (ui.voiceJob <= 0L) {
+                            Text(stringResource(R.string.oral_needVoiceFirst), color = Palette.muted, fontSize = 11.sp)
                         }
                     }
                 }
-                if ((tier == "flag" && !ui.canFlag) || (tier == "basic" && !ui.canModel)) {
-                    Text(stringResource(R.string.oral_channelOff), color = ConcatColors.warn, fontSize = 11.sp)
-                }
-                SectionLabel(stringResource(R.string.oral_res))
-                ChoiceChips(
-                    options = listOf("480", "720", "1080"),
-                    selected = res,
-                    label = { stringResource(R.string.oral_resN, it) },
-                    onSelect = { res = it },
-                )
-                val prevJob = if (ui.prevJob > 0L) ui.prevJob else model.prevDoneSwapJob(view, clip, "oral")
-                Row(
-                    Modifier.fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Palette.surface)
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(stringResource(R.string.oral_seam), fontSize = 12.sp, color = if (seam && prevJob > 0L) ConcatColors.accent else Palette.text)
-                        Text(
-                            stringResource(if (prevJob > 0L) R.string.oral_seamNote else R.string.oral_seamNoprev),
-                            fontSize = 10.sp, color = Palette.muted,
-                        )
+                // 步间导航：往前靠条件，往后随时
+                if (ui.step > 1) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { vm.step(ui.step - 1) }, modifier = Modifier.weight(1f)) {
+                            Text(stringResource(R.string.oral_back))
+                        }
+                        if (ui.step < 3) {
+                            Button(onClick = { vm.step(ui.step + 1) }, modifier = Modifier.weight(1f)) {
+                                Text(stringResource(R.string.oral_next))
+                            }
+                        }
                     }
-                    Switch(
-                        checked = seam && prevJob > 0L,
-                        onCheckedChange = { seam = it },
-                        enabled = prevJob > 0L,
-                    )
-                }
-                Button(
-                    onClick = {
-                        vm.send(model, view, clip, tier, audioMode, res, seam, prevJob, anchor, line, draft, voice, clipVoice)
-                        close()
-                    },
-                    enabled = ui.signedIn && !ui.sending && job == null && draft.isNotBlank(),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(stringResource(if (ui.sending) R.string.swap_sending else R.string.oral_run))
-                }
-                if (ui.maxSec > 0 && span.second - span.first > ui.maxSec) {
-                    Text(stringResource(R.string.oral_tooLong, "%.0f".format(ui.maxSec)), color = ConcatColors.warn, fontSize = 12.sp)
+                } else {
+                    val ready = ui.voiceJob > 0L && line.trim().length >= 2
+                    Button(
+                        onClick = { vm.step(2) },
+                        enabled = ready,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(stringResource(R.string.oral_next)) }
+                    if (!ready && !ui.voiceBusy) {
+                        Text(stringResource(R.string.oral_needVoiceFirst), color = Palette.muted, fontSize = 11.sp)
+                    }
                 }
             }
         }
     }
+}
+
+/** 三步条：1 新台词 · 2 新画面 · 3 新视频（只亮走过的；往回点自由，往前靠钮）。 */
+@Composable
+private fun StepBar(step: Int, onGo: (Int) -> Unit) {
+    val names = listOf(
+        stringResource(R.string.oral_step1),
+        stringResource(R.string.oral_step2),
+        stringResource(R.string.oral_step3),
+    )
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        for ((i, nm) in names.withIndex()) {
+            val no = i + 1
+            Box(
+                Modifier.weight(1f).clip(RoundedCornerShape(9.dp)).background(Palette.surface)
+                    .border(if (step == no) 2.dp else 1.dp, if (step == no) ConcatColors.accent else ConcatColors.line, RoundedCornerShape(9.dp))
+                    .clickable(enabled = no < step) { onGo(no) }
+                    .padding(horizontal = 8.dp, vertical = 7.dp),
+            ) {
+                Text("$no·$nm", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    color = if (step >= no) ConcatColors.accent else Palette.muted)
+            }
+        }
+    }
+}
+
+/** 表达 chip 的文案键（""/calm 都念「平静」）。 */
+private fun exprRes(k: String): Int = when (k) {
+    "happy" -> R.string.oral_exprHappy
+    "angry" -> R.string.oral_exprAngry
+    "sad" -> R.string.oral_exprSad
+    "excited" -> R.string.oral_exprExcited
+    "custom" -> R.string.oral_exprCustom
+    else -> R.string.oral_exprCalm
 }
 
 /** 场景图横滑格（SwapScene 那张 PicRow 是私有的，照同一个样子来；id 0＝一句人话「用默认」）。 */

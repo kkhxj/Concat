@@ -107,6 +107,11 @@ data class SwapRequest(
     val audioTo: Double = 0.0,
     /** 口播「选时间轴已配音素材」那一格的 id（⛔发给平台；重开抽屉/原样再打靠它回显）。 */
     val audioClip: String = "",
+    /**
+     * AI重拍（12-22 三步向导）配音干音的秒数：平台拿它定 {SECONDS} 并把产物对齐到
+     * 这个长度（长切尾/短补定格，⛔变速）。0＝不传＝老行为（按段窗）。界面⛔露这个数。
+     */
+    val secs: Double = 0.0,
 )
 
 /** One 换人换背景 job as the phone sees it: which clip it is for, and how far the platform got. */
@@ -785,6 +790,9 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                     // 裁剪跟素材走（12-22）：选了时间轴上已配音的一格就把它的源秒窗一起交，
                     // 不开这个口＝报文一字不增（老平台/老行为照跑）。
                     .also { if (req.audioTo > req.audioFrom && req.audioFrom >= 0.0) it.put("audioFrom", req.audioFrom).put("audioTo", req.audioTo) }
+                    // 成片跟着配音走（12-22 契约 §3）：把试听拿到的干音秒数递过去，平台按它垫尾+对齐；
+                    // 没配音/没测到＝0＝不传＝老行为（按段窗）。
+                    .also { if (req.secs > 0.0) it.put("secs", req.secs) }
             } else {
                 JSONObject().put("video", req.video)
                     .put("from", req.from).put("to", req.to)
@@ -1698,6 +1706,8 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     }
 
     fun dismissMessage() = _ui.update { it.copy(message = null) }
+    /** 固定按钮条（12-22）：不满足条件的功能点击＝预览上一句轻提示（⛔弹框、⛔禁用变灰）。 */
+    fun hint(message: String) = _ui.update { it.copy(message = message) }
     private fun t(@StringRes id: Int, vararg args: Any): String = getApplication<Application>().getString(id, *args)
     private fun say(message: String) = _ui.update { it.copy(message = message) }
     private fun selectedClip() = _ui.value.view?.clip(_ui.value.selected)

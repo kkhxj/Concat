@@ -11,7 +11,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -41,12 +40,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -105,8 +107,12 @@ import app.concat.editor.ui.theme.Radii
 import app.concat.editor.ui.theme.Spacing
 import kotlinx.coroutines.delay
 
-/** Which row of tools shows when nothing is selected. */
-private enum class Menu { Root, Audio, Text }
+/**
+ * 12-22 人令（v2 原型拍板）：按钮条**固定一排 10 枚**，进时间轴永远同一排，
+ * 不随选没选片段变化 ⇒ 原来那套「三态菜单（Root/Audio/Text）」整个撤掉。
+ * needs＝这一枚对片段的要求，不满足点击→预览上一句轻提示（⛔弹框）。
+ */
+private enum class Needs { None, Clip, Video, Sound }
 
 /** A tool's options, open above the toolbar. */
 private enum class Panel { Speed, Volume, Opacity, Fade, Crop, Mask, Animation, TextNew, TextEdit, Effects, Filters, Transitions, Aspect, Background, Captions, Speech, Voiceover, AiDub, Stickers, Cover, MediaChoice, Grab, WordTrim, SwapScene, Detext, Oral }
@@ -114,8 +120,18 @@ private enum class Panel { Speed, Volume, Opacity, Fade, Crop, Mask, Animation, 
 /** The panels that belong to the selected clip, closed when it is let go. */
 private val CLIP_PANELS = setOf(Panel.Speed, Panel.Volume, Panel.Opacity, Panel.Fade, Panel.Crop, Panel.Mask, Panel.Animation, Panel.TextEdit, Panel.Effects, Panel.Filters, Panel.WordTrim, Panel.SwapScene, Panel.Detext, Panel.Oral)
 
-/** One tool of the bottom toolbar. */
-private class Tool(val icon: ImageVector, val label: String, val enabled: Boolean = true, val active: Boolean = false, val onClick: () -> Unit)
+/**
+ * One tool of the bottom toolbar. submenu 非空＝这一枚点开是二级浮层（配音/更多），
+ * 浮层里的每一枚自己带条件（12-22 固定按钮条：一级永远 10 枚）。
+ */
+private class Tool(
+    val icon: ImageVector,
+    val label: String,
+    val enabled: Boolean = true,
+    val active: Boolean = false,
+    val submenu: List<Tool> = emptyList(),
+    val onClick: () -> Unit,
+)
 
 /**
  * The editor: a top bar, the preview (at most about 42% of
@@ -176,7 +192,6 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
     )
     val ui by model.ui.collectAsStateWithLifecycle()
     val haptics = LocalHapticFeedback.current
-    var menu by remember { mutableStateOf(Menu.Root) }
     var panel by remember {
         mutableStateOf(
             when (startTool) {
@@ -215,7 +230,6 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
             fullscreen -> fullscreen = false
             panel != null -> panel = null
             ui.selected != null -> model.select(null)
-            menu != Menu.Root -> menu = Menu.Root
             else -> model.close(onClosed)
         }
     }
@@ -307,7 +321,6 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                             bounds = ui.bounds,
                             onSelect = {
                                 model.select(it)
-                                if (it != null) menu = Menu.Root
                             },
                             onCommit = { id, p -> model.setTransform(id, p.scale, p.offsetX, p.offsetY, p.rotation) },
                             onEditText = {
@@ -364,7 +377,6 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                             onScrub = model::scrubTo,
                             onSelect = {
                                 model.select(it)
-                                if (it != null) menu = Menu.Root
                             },
                             onMove = model::move,
                             onTrim = model::trim,
@@ -460,16 +472,10 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                 if (!imeVisible) {
                     val tools = toolsFor(
                         selected = selected,
-                        menu = menu,
                         mainTrackId = mainTrackId,
                         panel = panel,
                         actions = ToolActions(
                             openPanel = { panel = if (panel == it) null else it },
-                            setMenu = { menu = it },
-                            deselect = {
-                                model.select(null)
-                                panel = null
-                            },
                             addMedia = ::addMedia,
                             askMedia = ::askMedia,
                             addOverlay = { pickOverlay.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
@@ -493,7 +499,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                             model = model,
                         ),
                     )
-                    Toolbar(tools, key = "${selected?.kind}-${selected != null}-$menu")
+                    Toolbar(tools)
                 }
             }
         }
@@ -641,30 +647,40 @@ private fun Transport(
     }
 }
 
+/**
+ * 固定一排（12-22 人令）：进时间轴永远同一排 10 枚，不随选片段换排、⛔返回箭头。
+ * submenu 非空的枚（配音 / 更多）点开＝二级浮层，浮层向上长。
+ */
 @Composable
-private fun Toolbar(tools: List<Tool>, key: String) {
+private fun Toolbar(tools: List<Tool>) {
     Box(Modifier.fillMaxWidth().height(Dimens.toolbar).background(ConcatColors.launchPanel)) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(ConcatColors.line))
-        // Keyed by what is selected, not by the tools' states, so a tool
-        // lighting up does not swap the row (and lose its scroll).
-        Crossfade(targetState = key, animationSpec = Motion.tweenShort(), label = "toolbar") { _ ->
-            val shown = tools
-            Row(
-                Modifier.fillMaxSize().horizontalScroll(rememberScrollState()).padding(horizontal = Spacing.xs, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                for ((i, tool) in shown.withIndex()) {
-                    if (i == 0 && tool.label.isEmpty()) {
-                        // The way back: a narrow chevron and a rule after it.
-                        Box(
-                            Modifier.width(44.dp).fillMaxHeight().clip(RoundedCornerShape(Radii.md)).clickable(onClickLabel = stringResource(R.string.phoneCommon_back), onClick = tool.onClick),
-                            contentAlignment = Alignment.Center,
-                        ) { ConcatIcon(tool.icon, size = 22.dp, label = stringResource(R.string.phoneCommon_back)) }
-                        Box(Modifier.width(1.dp).height(32.dp).background(ConcatColors.lineStrong))
-                        Spacer(Modifier.width(Spacing.xs))
-                    } else {
-                        ToolButton(tool.icon, tool.label, tool.onClick, active = tool.active, enabled = tool.enabled)
+        Row(
+            Modifier.fillMaxSize().horizontalScroll(rememberScrollState()).padding(horizontal = Spacing.xs, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            for (tool in tools) {
+                if (tool.submenu.isNotEmpty()) {
+                    var expanded by remember(tool.label) { mutableStateOf(false) }
+                    Box {
+                        ToolButton(tool.icon, tool.label, { expanded = !expanded }, active = tool.active || expanded, enabled = tool.enabled)
+                        DropdownMenu(
+                            expanded = expanded,
+                            onDismissRequest = { expanded = false },
+                            modifier = Modifier.widthIn(max = 320.dp),
+                            containerColor = ConcatColors.raised,
+                        ) {
+                            for (sub in tool.submenu) {
+                                DropdownMenuItem(
+                                    text = { Text(sub.label, style = ConcatType.label, color = ConcatColors.fg) },
+                                    leadingIcon = { ConcatIcon(sub.icon, size = 20.dp, tint = ConcatColors.fgMuted) },
+                                    onClick = { expanded = false; sub.onClick() },
+                                )
+                            }
+                        }
                     }
+                } else {
+                    ToolButton(tool.icon, tool.label, tool.onClick, active = tool.active, enabled = tool.enabled)
                 }
             }
         }
@@ -673,8 +689,6 @@ private fun Toolbar(tools: List<Tool>, key: String) {
 
 private class ToolActions(
     val openPanel: (Panel) -> Unit,
-    val setMenu: (Menu) -> Unit,
-    val deselect: () -> Unit,
     val addMedia: () -> Unit,
     /** The 媒体 tool: the choice of where the material comes from, not the picker itself. */
     val askMedia: () -> Unit,
@@ -694,129 +708,125 @@ private class ToolActions(
     val model: EditorViewModel,
 )
 
-/** The toolbar for what is selected (or the menu open when nothing is): only what the engine does. */
+/**
+ * 固定一排 10 枚（12-22 人令，v3 原型拍板）：AI换人 · AI重拍 · 按词裁剪 · 分割 · 配音 ·
+ * 去字幕 · 加素材 · 文字 · 特效 · 更多。一级不随选片段变化；条件不满足点击＝预览上一句轻提示
+ * （⛔弹框、⛔禁用变灰）。原来「选片段才露出」的普通件全部收进「更多」二级，功能零倒退。
+ * 三把平台枪（换人/重拍/去字幕）名字永远不变，状态只做后缀（12-20 夜人令那把尺照守）。
+ */
 @Composable
-private fun toolsFor(selected: Clip?, menu: Menu, mainTrackId: String?, panel: Panel?, actions: ToolActions): List<Tool> {
+private fun toolsFor(selected: Clip?, mainTrackId: String?, panel: Panel?, actions: ToolActions): List<Tool> {
     val a = actions
     val m = a.model
     fun open(which: Panel) = { a.openPanel(which) }
-    if (selected == null) {
-        return when (menu) {
-            Menu.Root -> listOf(
-                // 加素材排在第一个：一条片子从头到尾都要按它，⛔让人横着滑到底去找
-                Tool(ConcatIcons.Import, stringResource(R.string.common_media), active = panel == Panel.MediaChoice || panel == Panel.Grab, onClick = a.askMedia),
-                Tool(ConcatIcons.Razor, stringResource(R.string.titleBar_edit), onClick = a.selectMain),
-                Tool(ConcatIcons.Music, stringResource(R.string.common_audio)) { a.setMenu(Menu.Audio) },
-                Tool(ConcatIcons.TextMark, stringResource(R.string.common_text)) { a.setMenu(Menu.Text) },
-                Tool(ConcatIcons.Sticker, stringResource(R.string.mediaPane_stickers), active = panel == Panel.Stickers, onClick = open(Panel.Stickers)),
-                Tool(ConcatIcons.Image, stringResource(R.string.phoneEditor_overlay), onClick = a.addOverlay),
-                Tool(ConcatIcons.Sparkle, stringResource(R.string.common_effects), active = panel == Panel.Effects) {
-                    a.selectMain()
-                    a.openPanel(Panel.Effects)
-                },
-                Tool(ConcatIcons.Filter, stringResource(R.string.mediaPane_filters), active = panel == Panel.Filters) {
-                    a.selectMain()
-                    a.openPanel(Panel.Filters)
-                },
-                Tool(ConcatIcons.Rows, stringResource(R.string.captions_captions), active = panel == Panel.Captions, onClick = open(Panel.Captions)),
-                Tool(ConcatIcons.Transition, stringResource(R.string.mediaPane_transitions), active = panel == Panel.Transitions, onClick = open(Panel.Transitions)),
-                Tool(ConcatIcons.Fit, stringResource(R.string.phoneEditor_aspect), active = panel == Panel.Aspect, onClick = open(Panel.Aspect)),
-                Tool(ConcatIcons.Slot, stringResource(R.string.clipInspector_background), active = panel == Panel.Background, onClick = open(Panel.Background)),
-                Tool(ConcatIcons.Sliders, stringResource(R.string.common_adjust)) {
-                    a.selectMain()
-                    a.catalogue(Shelf.Effects, true)
-                },
-            )
-            Menu.Audio -> listOf(
-                Tool(ConcatIcons.ChevronLeft, "") { a.setMenu(Menu.Root) },
-                Tool(ConcatIcons.Import, stringResource(R.string.sounds_sounds), onClick = a.addAudio),
-                Tool(ConcatIcons.Mic, stringResource(R.string.voiceover_title), active = panel == Panel.Voiceover, onClick = open(Panel.Voiceover)),
-                Tool(ConcatIcons.Waveform, stringResource(R.string.speech_textToSpeech), active = panel == Panel.Speech, onClick = open(Panel.Speech)),
-                Tool(ConcatIcons.Sparkle, stringResource(R.string.aiDub_title), active = panel == Panel.AiDub, onClick = open(Panel.AiDub)),
-                Tool(ConcatIcons.Rows, stringResource(R.string.captions_captions), active = panel == Panel.Captions, onClick = open(Panel.Captions)),
-            )
-            Menu.Text -> listOf(
-                Tool(ConcatIcons.ChevronLeft, "") { a.setMenu(Menu.Root) },
-                Tool(ConcatIcons.Plus, stringResource(R.string.phonePanels_addText), active = panel == Panel.TextNew, onClick = open(Panel.TextNew)),
-                Tool(ConcatIcons.Rows, stringResource(R.string.mediaPane_autoCaptions), active = panel == Panel.Captions, onClick = open(Panel.Captions)),
-                Tool(ConcatIcons.Waveform, stringResource(R.string.speech_textToSpeech), active = panel == Panel.Speech, onClick = open(Panel.Speech)),
-            )
+    val hintClip = stringResource(R.string.editor_needClip)
+    val hintVideo = stringResource(R.string.editor_needVideoClip)
+    val hintSound = stringResource(R.string.editor_needSoundClip)
+    val isVideo = selected?.kind == ClipKind.Video
+    val isAudio = selected?.kind == ClipKind.Audio
+    val isText = selected?.kind == ClipKind.Text
+    val isTrans = selected?.kind == ClipKind.Transition
+    val picture = selected != null && (isVideo || selected.kind == ClipKind.Image)
+    val sound = selected != null && (isVideo || isAudio)
+    val moved = selected != null &&
+        (selected.scale != 1.0 || selected.offsetX != 0.0 || selected.offsetY != 0.0 || selected.rotation != 0.0)
+    // 每一枚的点击都先过片段条件闸：不满足只说人话，动作不落地（转场条不是片段意义上的"画面"）。
+    fun guard(needs: Needs, then: () -> Unit): () -> Unit = {
+        when {
+            needs == Needs.None -> then()
+            selected == null || isTrans -> m.hint(hintClip)
+            needs == Needs.Video && !isVideo -> m.hint(hintVideo)
+            needs == Needs.Sound && !sound -> m.hint(hintSound)
+            else -> then()
         }
     }
-    val back = Tool(ConcatIcons.ChevronLeft, "", onClick = a.deselect)
-    if (selected.kind == ClipKind.Transition) {
-        return listOf(
-            back,
-            Tool(ConcatIcons.Transition, stringResource(R.string.phoneEditor_change), active = panel == Panel.Transitions, onClick = open(Panel.Transitions)),
-            Tool(ConcatIcons.Sliders, stringResource(R.string.common_adjust)) { a.catalogue(Shelf.Transitions, true) },
-            Tool(ConcatIcons.Copy, stringResource(R.string.studio_duplicate), onClick = m::duplicate),
-            Tool(ConcatIcons.Trash, stringResource(R.string.common_delete), onClick = m::delete),
-        )
-    }
-    val picture = selected.kind == ClipKind.Video || selected.kind == ClipKind.Image
-    val sound = selected.kind == ClipKind.Video || selected.kind == ClipKind.Audio
-    val moved = selected.scale != 1.0 || selected.offsetX != 0.0 || selected.offsetY != 0.0 || selected.rotation != 0.0
-    return buildList {
-        add(back)
-        if (selected.kind == ClipKind.Text) add(Tool(ConcatIcons.TextMark, stringResource(R.string.titleBar_edit), active = panel == Panel.TextEdit, onClick = open(Panel.TextEdit)))
-        add(Tool(ConcatIcons.Split, stringResource(R.string.phoneEditor_split), onClick = a.split))
-        // 圈词粗裁（12-18）：拖两端是精修，认词是"我要中间那句"
-        if (sound) add(Tool(ConcatIcons.TrimFollow, stringResource(R.string.wordTrim_title), active = panel == Panel.WordTrim, onClick = open(Panel.WordTrim)))
-        // 换人换背景（12-19）：排在按词裁剪后面、速度前面（人令 12-18 就是这个位置）。
-        // 只吃视频格：一条静图没有可换的房间和动作。跑着的时候按钮本身也报进度。
-        if (selected.kind == ClipKind.Video) {
-            // 名字**永远是「换人换背景」**，状态只做后缀（12-20 夜人令：按钮顶替成"没生成成"，
-            // 人以为这个功能没了）。后缀和片段上的暗罩是同一句话（swapNote）。
-            val note = m.swapNote(selected.id)
-            val name = stringResource(R.string.swap_title)
-            add(Tool(ConcatIcons.Wand, if (note == null) name else "$name · $note",
-                active = panel == Panel.SwapScene, onClick = open(Panel.SwapScene)))
-            // AI去字幕（12-20 人令）：紧挨「换人换背景」后面。名字永远不变，状态只做后缀
-            // （和换人同一把尺）。跑着时后缀照走，去字幕的进度字样跟着台账 mode 走。
-            val detextNote = m.swapNote(selected.id, "detext")
-            val detextName = stringResource(R.string.detext_title)
-            add(Tool(ConcatIcons.Sparkle, if (detextNote == null) detextName else "$detextName · $detextNote",
-                active = panel == Panel.Detext, onClick = open(Panel.Detext)))
-            // AI口播二创（12-22）：同一格上再演一条——新台词新动作，人景房照旧。规矩同前两把：
-            // 名字永远是「AI口播」，状态只做后缀；同一格⛔同时跑两枪（项目机器管着）。
-            val oralNote = m.swapNote(selected.id, "oral")
-            val oralName = stringResource(R.string.oral_title)
-            add(Tool(ConcatIcons.Mic, if (oralNote == null) oralName else "$oralName · $oralNote",
-                active = panel == Panel.Oral, onClick = open(Panel.Oral)))
-        }
-        if (selected.kind != ClipKind.Text) add(Tool(ConcatIcons.SpeedConstant, stringResource(R.string.common_speed), active = panel == Panel.Speed, onClick = open(Panel.Speed)))
-        if (sound) add(Tool(ConcatIcons.Volume, stringResource(R.string.phoneCommon_volume), active = panel == Panel.Volume, onClick = open(Panel.Volume)))
-        if (sound) add(Tool(ConcatIcons.Curves, stringResource(R.string.motion_fade), active = panel == Panel.Fade, onClick = open(Panel.Fade)))
-        add(Tool(ConcatIcons.Trash, stringResource(R.string.common_delete), onClick = m::delete))
-        add(Tool(ConcatIcons.Copy, stringResource(R.string.studio_duplicate), onClick = m::duplicate))
-        add(Tool(ConcatIcons.Sparkle, stringResource(R.string.common_effects), active = panel == Panel.Effects, onClick = open(Panel.Effects)))
-        if (selected.kind != ClipKind.Audio) add(Tool(ConcatIcons.Filter, stringResource(R.string.mediaPane_filters), active = panel == Panel.Filters, onClick = open(Panel.Filters)))
-        add(Tool(ConcatIcons.Sliders, stringResource(R.string.common_adjust)) { a.catalogue(Shelf.Effects, true) })
-        if (selected.kind != ClipKind.Audio) add(Tool(ConcatIcons.Eye, stringResource(R.string.common_opacity), active = panel == Panel.Opacity, onClick = open(Panel.Opacity)))
-        if (picture) add(Tool(ConcatIcons.FlipH, stringResource(R.string.motion_flip), active = selected.flipH, onClick = m::flip))
-        if (selected.placeable) add(Tool(ConcatIcons.Wand, stringResource(R.string.phoneClipLook_animation), active = panel == Panel.Animation, onClick = open(Panel.Animation)))
-        if (picture) add(Tool(ConcatIcons.Frame, stringResource(R.string.clipInspector_crop), active = panel == Panel.Crop, onClick = open(Panel.Crop)))
-        if (picture) add(Tool(ConcatIcons.MaskCircle, stringResource(R.string.mask_title), active = panel == Panel.Mask, onClick = open(Panel.Mask)))
-        if (picture) add(Tool(ConcatIcons.Pause, stringResource(R.string.timelinePane_freeze), onClick = m::freeze))
-        if (selected.kind == ClipKind.Video || selected.kind == ClipKind.Audio) {
-            val running = a.reversing
-            when {
-                running?.first == selected.id ->
-                    add(Tool(ConcatIcons.Reverse, stringResource(R.string.phoneEditor_reversing, (running.second * 100).toInt()), active = true, onClick = m::cancelReverse))
-                else -> add(Tool(ConcatIcons.Reverse, stringResource(R.string.common_reverse), enabled = running == null, onClick = m::reverse))
+    // 三把平台枪的后缀：只有选中视频格时才算（没选/选错时名字干干净净，不挂状态）。
+    val swapName = stringResource(R.string.swap_title)
+    val swapNote = if (isVideo) m.swapNote(selected!!.id) else null
+    val oralName = stringResource(R.string.oral_title)
+    val oralNote = if (isVideo) m.swapNote(selected.id, "oral") else null
+    val detextName = stringResource(R.string.detext_title)
+    val detextNote = if (isVideo) m.swapNote(selected.id, "detext") else null
+    val speechItems = listOf(
+        Tool(ConcatIcons.Sparkle, stringResource(R.string.aiDub_title), active = panel == Panel.AiDub, onClick = open(Panel.AiDub)),
+        Tool(ConcatIcons.Mic, stringResource(R.string.editor_recOwn), active = panel == Panel.Voiceover, onClick = open(Panel.Voiceover)),
+        Tool(ConcatIcons.Import, stringResource(R.string.editor_pickDry), onClick = a.addAudio),
+    )
+    val moreItems = buildList {
+        if (selected != null) {
+            add(Tool(ConcatIcons.Copy, stringResource(R.string.studio_duplicate), onClick = m::duplicate))
+            add(Tool(ConcatIcons.Trash, stringResource(R.string.common_delete), onClick = m::delete))
+            if (isTrans) {
+                add(Tool(ConcatIcons.Transition, stringResource(R.string.phoneEditor_change), active = panel == Panel.Transitions, onClick = open(Panel.Transitions)))
+            } else {
+                if (isText) add(Tool(ConcatIcons.TextMark, stringResource(R.string.titleBar_edit), active = panel == Panel.TextEdit, onClick = open(Panel.TextEdit)))
+                if (!isText) add(Tool(ConcatIcons.SpeedConstant, stringResource(R.string.common_speed), active = panel == Panel.Speed, onClick = open(Panel.Speed)))
+                if (sound) add(Tool(ConcatIcons.Volume, stringResource(R.string.phoneCommon_volume), active = panel == Panel.Volume, onClick = open(Panel.Volume)))
+                if (sound) add(Tool(ConcatIcons.Curves, stringResource(R.string.motion_fade), active = panel == Panel.Fade, onClick = open(Panel.Fade)))
+                if (!isAudio) add(Tool(ConcatIcons.Filter, stringResource(R.string.mediaPane_filters), active = panel == Panel.Filters, onClick = open(Panel.Filters)))
+                if (!isAudio) add(Tool(ConcatIcons.Eye, stringResource(R.string.common_opacity), active = panel == Panel.Opacity, onClick = open(Panel.Opacity)))
+                if (picture) add(Tool(ConcatIcons.FlipH, stringResource(R.string.motion_flip), active = selected.flipH, onClick = m::flip))
+                if (selected.placeable) add(Tool(ConcatIcons.Wand, stringResource(R.string.phoneClipLook_animation), active = panel == Panel.Animation, onClick = open(Panel.Animation)))
+                if (picture) add(Tool(ConcatIcons.Frame, stringResource(R.string.clipInspector_crop), active = panel == Panel.Crop, onClick = open(Panel.Crop)))
+                if (picture) add(Tool(ConcatIcons.MaskCircle, stringResource(R.string.mask_title), active = panel == Panel.Mask, onClick = open(Panel.Mask)))
+                if (picture) add(Tool(ConcatIcons.Pause, stringResource(R.string.timelinePane_freeze), onClick = m::freeze))
+                if (sound && !isText) {
+                    val running = a.reversing
+                    when {
+                        running?.first == selected.id ->
+                            add(Tool(ConcatIcons.Reverse, stringResource(R.string.phoneEditor_reversing, (running.second * 100).toInt()), active = true, onClick = m::cancelReverse))
+                        else -> add(Tool(ConcatIcons.Reverse, stringResource(R.string.common_reverse), enabled = running == null, onClick = m::reverse))
+                    }
+                }
+                if (picture || isAudio) add(Tool(ConcatIcons.Import, stringResource(R.string.export_replace)) { a.replace(isAudio) })
+                if (picture || isAudio) {
+                    val slot = a.view?.media?.firstOrNull { it.id == selected.mediaId }?.placeholder == true
+                    add(Tool(ConcatIcons.Slot, stringResource(R.string.phoneTemplates_slot), active = slot, onClick = m::toggleSlot))
+                }
+                if (isVideo) add(Tool(if (selected.muted) ConcatIcons.VolumeOff else ConcatIcons.Volume, stringResource(if (selected.muted) R.string.phoneEditor_unmute else R.string.studio_mute), onClick = m::toggleMute))
+                if (selected.placeable) add(Tool(ConcatIcons.Reset, stringResource(R.string.phoneCommon_reset), enabled = moved, onClick = m::resetTransform))
+                if (selected.kind.hasSound) add(Tool(ConcatIcons.Rows, stringResource(R.string.captions_captions), active = panel == Panel.Captions, onClick = open(Panel.Captions)))
             }
         }
-        if (picture || selected.kind == ClipKind.Audio) add(Tool(ConcatIcons.Import, stringResource(R.string.export_replace)) { a.replace(selected.kind == ClipKind.Audio) })
-        // A file the template asks a person for, when this project is saved as one.
-        if (picture || selected.kind == ClipKind.Audio) {
-            val slot = a.view?.media?.firstOrNull { it.id == selected.mediaId }?.placeholder == true
-            add(Tool(ConcatIcons.Slot, stringResource(R.string.phoneTemplates_slot), active = slot, onClick = m::toggleSlot))
+        // 项目级常件：原来散在没选片段那一排的，全在这（选着片段时一样点得到）。
+        if (selected == null || isTrans) {
+            add(Tool(ConcatIcons.Razor, stringResource(R.string.editor_frame), onClick = a.selectMain))
+            add(Tool(ConcatIcons.Sliders, stringResource(R.string.common_adjust)) {
+                if (selected == null) a.selectMain()
+                a.catalogue(if (isTrans) Shelf.Transitions else Shelf.Effects, true)
+            })
+            add(Tool(ConcatIcons.Rows, stringResource(R.string.captions_captions), active = panel == Panel.Captions, onClick = open(Panel.Captions)))
+            add(Tool(ConcatIcons.Filter, stringResource(R.string.mediaPane_filters), active = panel == Panel.Filters, onClick = open(Panel.Filters)))
         }
-        if (selected.kind == ClipKind.Video) add(Tool(if (selected.muted) ConcatIcons.VolumeOff else ConcatIcons.Volume, stringResource(if (selected.muted) R.string.phoneEditor_unmute else R.string.studio_mute), onClick = m::toggleMute))
-        if (selected.placeable) add(Tool(ConcatIcons.Reset, stringResource(R.string.phoneCommon_reset), enabled = moved, onClick = m::resetTransform))
-        if (selected.kind.hasSound) add(Tool(ConcatIcons.Rows, stringResource(R.string.captions_captions), active = panel == Panel.Captions, onClick = open(Panel.Captions)))
-        if (picture && selected.trackId == mainTrackId) add(Tool(ConcatIcons.Transition, stringResource(R.string.clipInspector_transition), active = panel == Panel.Transitions, onClick = open(Panel.Transitions)))
+        add(Tool(ConcatIcons.Sticker, stringResource(R.string.mediaPane_stickers), active = panel == Panel.Stickers, onClick = open(Panel.Stickers)))
+        add(Tool(ConcatIcons.Image, stringResource(R.string.phoneEditor_overlay), onClick = a.addOverlay))
+        add(Tool(ConcatIcons.Waveform, stringResource(R.string.speech_textToSpeech), active = panel == Panel.Speech, onClick = open(Panel.Speech)))
+        add(Tool(ConcatIcons.Transition, stringResource(R.string.mediaPane_transitions), active = panel == Panel.Transitions, onClick = open(Panel.Transitions)))
+        add(Tool(ConcatIcons.Fit, stringResource(R.string.phoneEditor_aspect), active = panel == Panel.Aspect, onClick = open(Panel.Aspect)))
+        add(Tool(ConcatIcons.Slot, stringResource(R.string.clipInspector_background), active = panel == Panel.Background, onClick = open(Panel.Background)))
     }
+    return listOf(
+        Tool(ConcatIcons.Wand, if (swapNote == null) swapName else "$swapName · $swapNote",
+            active = panel == Panel.SwapScene, onClick = guard(Needs.Video, open(Panel.SwapScene))),
+        Tool(ConcatIcons.Mic, if (oralNote == null) oralName else "$oralName · $oralNote",
+            active = panel == Panel.Oral, onClick = guard(Needs.Video, open(Panel.Oral))),
+        Tool(ConcatIcons.TrimFollow, stringResource(R.string.wordTrim_title),
+            active = panel == Panel.WordTrim, onClick = guard(Needs.Sound, open(Panel.WordTrim))),
+        Tool(ConcatIcons.Split, stringResource(R.string.phoneEditor_split), onClick = guard(Needs.Clip, a.split)),
+        Tool(ConcatIcons.Music, stringResource(R.string.editor_dub),
+            active = panel == Panel.AiDub || panel == Panel.Voiceover, submenu = speechItems) {},
+        Tool(ConcatIcons.EyeOff, if (detextNote == null) detextName else "$detextName · $detextNote",
+            active = panel == Panel.Detext, onClick = guard(Needs.Video, open(Panel.Detext))),
+        Tool(ConcatIcons.Import, stringResource(R.string.editor_addMedia),
+            active = panel == Panel.MediaChoice || panel == Panel.Grab, onClick = a.askMedia),
+        Tool(ConcatIcons.TextMark, stringResource(R.string.editor_word),
+            active = panel == Panel.TextNew, onClick = open(Panel.TextNew)),
+        Tool(ConcatIcons.Sparkle, stringResource(R.string.editor_fx), active = panel == Panel.Effects) {
+            if (selected == null) a.selectMain()
+            a.openPanel(Panel.Effects)
+        },
+        Tool(ConcatIcons.More, stringResource(R.string.editor_more), submenu = moreItems) {},
+    )
 }
 
 /** A title's words edited where they sit: the keyboard up, the words over a dimmed frame. */
