@@ -99,6 +99,14 @@ data class SwapRequest(
     val anchorId: Long = 0,
     val res: String = "480",
     val lineText: String = "",
+    /**
+     * 12-22 修「裁剪是无效的，选的还是原始的」：借音/口播选一条时间轴素材时，把**那一格自己
+     * 的源秒窗**一起报给平台，平台按它剪声⛔拿整条文件。0＝不传（老行为，旧平台也照跑）。
+     */
+    val audioFrom: Double = 0.0,
+    val audioTo: Double = 0.0,
+    /** 口播「选时间轴已配音素材」那一格的 id（⛔发给平台；重开抽屉/原样再打靠它回显）。 */
+    val audioClip: String = "",
 )
 
 /** One 换人换背景 job as the phone sees it: which clip it is for, and how far the platform got. */
@@ -767,16 +775,23 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                 JSONObject().put("video", req.video)
                     .put("from", req.from).put("to", req.to)
                     .put("tier", req.tier.ifBlank { "basic" })
-                    .put("audioMode", req.audioMode.ifBlank { "model" })
+                    // 「选时间轴已配音素材」在平台上就是"自己的一条声音"（mine 同一张嘴），
+                    // 差别只在下面那两颗裁剪窗——UI 的 clip 档位翻成 mine 再交。
+                    .put("audioMode", req.audioMode.ifBlank { "model" }.let { if (it == "clip") "mine" else it })
                     .put("audio", snd).put("anchor", req.anchorId)
                     .put("promptText", req.promptText).put("res", req.res.ifBlank { "480" })
                     .put("clip", req.clipId).put("line", req.lineText)
                     .also { if (req.seam && req.prev > 0L) it.put("seam", true).put("prev", req.prev) }
+                    // 裁剪跟素材走（12-22）：选了时间轴上已配音的一格就把它的源秒窗一起交，
+                    // 不开这个口＝报文一字不增（老平台/老行为照跑）。
+                    .also { if (req.audioTo > req.audioFrom && req.audioFrom >= 0.0) it.put("audioFrom", req.audioFrom).put("audioTo", req.audioTo) }
             } else {
                 JSONObject().put("video", req.video)
                     .put("from", req.from).put("to", req.to)
                     .put("char", req.char).put("scene", req.scene).put("audio", snd)
                     .put("clip", req.clipId)          // 台账记下是哪一格：重开接得回来（12-19）
+                    // 借音的裁剪窗（12-22 同一颗修）：不传＝今天的行为一字不变
+                    .also { if (req.audioTo - req.audioFrom >= 0.2 && req.audioFrom >= 0.0) it.put("audioFrom", req.audioFrom).put("audioTo", req.audioTo) }
                     .put("mode", req.mode.ifBlank { "swap" })   // detext＝AI去字幕（缺省 swap＝旧行为一字不动）
                     // 无缝衔接（12-20 人令）：开关默认不开；开了才把这两颗递过去，平台拿 prev 那枪的
                     // 产物自己截尾巴喂链——手机⛔自己剪、⛔把上一段字节再传一遍。不开＝报文一字不增。

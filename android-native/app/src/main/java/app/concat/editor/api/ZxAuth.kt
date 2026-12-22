@@ -189,12 +189,16 @@ object ZxAuth {
     // -- the wire --
 
     private fun open(method: String, path: String): HttpURLConnection {
-        val link = URL(baseUrl() + path).openConnection() as HttpURLConnection
+        // 12-22 场景图走对象存储：绝对地址＝平台给的限时链，**签名就是鉴权**。⛔拼 baseUrl，也
+        // ⛔带 Authorization——跟随重定向会把我们的令牌递到别人的域名上，而对象存储见到 Bearer
+        // 头会与链上的签名打架直接拒收。
+        val external = path.startsWith("http://") || path.startsWith("https://")
+        val link = (if (external) URL(path) else URL(baseUrl() + path)).openConnection() as HttpURLConnection
         link.requestMethod = method
         link.connectTimeout = 15_000
         link.readTimeout = 60_000
         link.instanceFollowRedirects = true
-        token().takeIf { it.isNotBlank() }?.let { link.setRequestProperty("Authorization", "Bearer $it") }
+        if (!external) token().takeIf { it.isNotBlank() }?.let { link.setRequestProperty("Authorization", "Bearer $it") }
         return link
     }
 

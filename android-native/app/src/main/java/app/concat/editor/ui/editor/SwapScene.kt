@@ -373,7 +373,15 @@ class SwapSceneViewModel(application: Application) : AndroidViewModel(applicatio
     fun thumb(id: Long) {
         if (id <= 0 || _ui.value.pics.containsKey(id)) return
         viewModelScope.launch {
-            val painted = runCatching { io { ZxAuth.picture("/scene/img?id=$id", cacheKey = "scene-$id") } }.getOrNull() ?: return@launch
+            // 12-22 人令「场景图加载很慢……改成走对象存储」：先问平台要限时链（图在桶那边，
+            // CDN 口秒开）；旧服务器答不上这个口、或链取不到字节 ⇒ 回老的直发字节口，功能不塌。
+            val painted = io {
+                val viaLink = runCatching {
+                    val url = ZxAuth.get("/scene/link?id=$id").optString("url")
+                    if (url.isNotBlank()) ZxAuth.picture(url, cacheKey = "scene-$id") else null
+                }.getOrNull()
+                viaLink ?: ZxAuth.picture("/scene/img?id=$id", cacheKey = "scene-$id")
+            } ?: return@launch
             _ui.update { if (it.pics.containsKey(id)) it else it.copy(pics = it.pics + (id to painted.asImageBitmap())) }
         }
     }
@@ -405,10 +413,16 @@ class SwapSceneViewModel(application: Application) : AndroidViewModel(applicatio
                 if (who.first > 0) "" else runCatching { io { sha256(f) } }.getOrDefault("")
             }
             var borrowed = ""
+            // 12-22 修「裁剪是无效的，选的还是原始的」：借哪一格，就把它**自己的源秒窗**一起交
+            //（window 是现成口径：sourceStart → sourceStart + duration×speed）。平台拿它剪声，
+            // ⛔再拿视频段的窗口去顶。不借音＝这两颗不填，报文一字不增。
+            var winFrom = 0.0
+            var winTo = 0.0
             val sound = if (!audio.startsWith("clip:")) audio else {
                 val other = view.clip(audio.removePrefix("clip:"))
                 val of = other?.let { file(view, it) }
                 borrowed = of?.absolutePath ?: ""
+                other?.let { winFrom = window(it).first; winTo = window(it).second }
                 val quick = of?.name?.let { Regex("link-(\\d+)-").find(it)?.groupValues?.get(1)?.toLongOrNull() } ?: 0L
                 if (quick > 0L) quick.toString() else of?.let { runCatching { io { sha256(it) } }.getOrDefault("orig") }.orEmpty()
             }
@@ -426,6 +440,8 @@ class SwapSceneViewModel(application: Application) : AndroidViewModel(applicatio
                     // 相册替换/导入的字节平台没见过：开枪前拿这两个路径先补行（12-20 夜）
                     path = f.absolutePath,
                     audioPath = borrowed,
+                    audioFrom = winFrom,
+                    audioTo = winTo,
                     // 无缝衔接＝开关＋上一段那枪的 id，平台拿 id 自己去取尾巴（12-20 人令）
                     seam = seam && prev > 0L,
                     prev = prev,

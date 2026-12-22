@@ -351,8 +351,17 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
     fun thumb(id: Long) {
         if (id <= 0 || _ui.value.pics.containsKey(id)) return
         viewModelScope.launch {
-            val painted = runCatching { io { ZxAuth.picture("/scene/img?id=$id", cacheKey = "oral-anchor-$id") } }.getOrNull()
-                ?: return@launch
+            // 12-22 人令「场景图加载很慢……改成走对象存储」：先问限时链（桶那边是 CDN 口），
+            // 链口答不上/取不到字节才回老的直发字节口（缓存键不变，老缓存继续命中）。
+            val painted = runCatching {
+                io {
+                    val viaLink = runCatching {
+                        val url = ZxAuth.get("/scene/link?id=$id").optString("url")
+                        if (url.isNotBlank()) ZxAuth.picture(url, cacheKey = "oral-anchor-$id") else null
+                    }.getOrNull()
+                    viaLink ?: ZxAuth.picture("/scene/img?id=$id", cacheKey = "oral-anchor-$id")
+                }
+            }.getOrNull() ?: return@launch
             _ui.update { if (it.pics.containsKey(id)) it else it.copy(pics = it.pics + (id to painted.asImageBitmap())) }
         }
     }
@@ -416,19 +425,21 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
      * 抽屉即点即收，进度长在这一格上（同换人换背景那套）。稿子没块标签＝⛔起枪。
      */
     fun send(model: EditorViewModel, view: ProjectView, clip: Clip, tier: String, audioMode: String,
-             res: String, seam: Boolean, prev: Long, anchor: Long, line: String, prompt: String, voice: Long) {
+             res: String, seam: Boolean, prev: Long, anchor: Long, line: String, prompt: String, voice: Long,
+             clipVoice: String = "") {
         val now = _ui.value
         val body = prompt.trim()
         if (body.length < 60 || !body.contains("【台词】") || !body.contains("【台词-动作卡点】")) {
             _ui.update { it.copy(error = text(R.string.oral_needCard)) }
             return
         }
-        val sound = when (audioMode) {
+        val sound0 = when (audioMode) {
             "tts" -> if (voice > 0) voice.toString() else ""
             "mine" -> now.mineSha
+            "clip" -> if (clipVoice.isNotBlank()) "clip-pending" else ""   // 真身（sha）在协程里现算
             else -> ""
         }
-        if (audioMode != "model" && sound.isBlank()) {
+        if (audioMode != "model" && sound0.isBlank()) {
             _ui.update { it.copy(error = text(R.string.oral_pickVoice)) }
             return
         }
@@ -445,6 +456,29 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
                 _ui.update { it.copy(sending = false, error = text(R.string.oral_missing)) }
                 return@launch
             }
+            // 12-22「选已配音的素材，不是重新走 TTS」+「裁剪是无效的，选的还是原始的」的根治：
+            // 选中那一格按**内容**交（sha——口播档数字 id 会撞别人的 voice_jobs 行，见 zx.15 注释），
+            // 并把那一格**自己的源秒窗**一起交（audioFrom/audioTo）。字节没进过表照样走补行老路。
+            var sound = sound0
+            var soundPath = if (audioMode == "mine") now.minePath else ""
+            var winFrom = 0.0
+            var winTo = 0.0
+            if (audioMode == "clip") {
+                val other = view.clip(clipVoice)
+                val of = other?.let { file(view, it) }
+                if (of == null) {
+                    _ui.update { it.copy(sending = false, error = text(R.string.oral_clipGone)) }
+                    return@launch
+                }
+                val digest = runCatching { io { sha256(of) } }.getOrDefault("")
+                if (digest.isBlank()) {
+                    _ui.update { it.copy(sending = false, error = text(R.string.swap_missing)) }
+                    return@launch
+                }
+                sound = digest
+                soundPath = of.absolutePath
+                other?.let { winFrom = window(it).first; winTo = window(it).second }
+            }
             model.swap(
                 SwapRequest(
                     clipId = clip.id,
@@ -454,7 +488,10 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
                     to = span.second,
                     // 自己念：本机那条音频由 model.swap 按 sha 补行进表，抽屉⛔等它
                     audio = sound,
-                    audioPath = if (audioMode == "mine") now.minePath else "",
+                    audioPath = soundPath,
+                    audioFrom = winFrom,
+                    audioTo = winTo,
+                    audioClip = if (audioMode == "clip") clipVoice else "",
                     path = f.absolutePath,
                     mode = "oral",
                     tier = tier,
@@ -603,6 +640,8 @@ fun OralSheet(vm: OralSheetViewModel, model: EditorViewModel, view: ProjectView,
     var anchor by remember(clip.id) { mutableLongStateOf(job?.request?.anchorId ?: 0L) }
     var seam by remember(clip.id) { mutableStateOf(job?.request?.seam ?: false) }
     var voice by remember(clip.id) { mutableLongStateOf(job?.request?.audio?.toLongOrNull() ?: 0L) }
+    // 12-22「从时间轴选已配音的素材」：选中的那一格（重开抽屉回显 + 原样再打都拿它）
+    var clipVoice by remember(clip.id) { mutableStateOf(job?.request?.audioClip.orEmpty()) }
     var req by remember { mutableStateOf("") }
     // 确认稿人改过就以改的为准（开枪传的就是这一份全文）
     var draft by remember { mutableStateOf(job?.request?.promptText.orEmpty()) }
@@ -741,13 +780,14 @@ fun OralSheet(vm: OralSheetViewModel, model: EditorViewModel, view: ProjectView,
                 // ── 块3 声音三选（并存；档位冲突由平台门口顶回，手机⛔替人猜） ──
                 SectionLabel(stringResource(R.string.oral_audio))
                 ChoiceChips(
-                    options = listOf("model", "tts", "mine"),
+                    options = listOf("model", "tts", "mine", "clip"),
                     selected = audioMode,
                     label = {
                         stringResource(
                             when (it) {
                                 "tts" -> R.string.oral_audioTts
                                 "mine" -> R.string.oral_audioMine
+                                "clip" -> R.string.oral_audioClip
                                 else -> R.string.oral_audioModel
                             },
                         )
@@ -772,6 +812,39 @@ fun OralSheet(vm: OralSheetViewModel, model: EditorViewModel, view: ProjectView,
                                     )
                                 }
                             }
+                        }
+                        if (!ui.canAud) Text(stringResource(R.string.oral_channelAudOff), color = ConcatColors.warn, fontSize = 11.sp)
+                    }
+                    "clip" -> {
+                        // 12-22 人令「从时间轴上选已经配好的，不是重新走 TTS」：摆本条时间轴上
+                        // 其它带声的格子（配音件优先、视频件其次），拿它**自己的裁剪窗**去取声。
+                        val cands = view.clips.filter {
+                            it.id != clip.id && (it.kind == ClipKind.Audio || it.kind == ClipKind.Video)
+                        }.sortedBy { if (it.kind == ClipKind.Audio) 0 else 1 }
+                        if (cands.isEmpty()) {
+                            Text(stringResource(R.string.oral_clipNone), color = Palette.muted, fontSize = 11.sp)
+                        } else {
+                            Row(
+                                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                for (c in cands.take(6)) {
+                                    val chosen = clipVoice == c.id
+                                    FilterChip(
+                                        selected = chosen,
+                                        onClick = { clipVoice = if (chosen) "" else c.id },
+                                        label = {
+                                            val w = vm.window(c)
+                                            Text(
+                                                (c.name.ifBlank { stringResource(R.string.oral_clipFallback) }) +
+                                                    " · %.1f-%.1fs".format(w.first, w.second),
+                                                maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.sp,
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                            Text(stringResource(R.string.oral_clipNote), color = Palette.muted, fontSize = 11.sp)
                         }
                         if (!ui.canAud) Text(stringResource(R.string.oral_channelAudOff), color = ConcatColors.warn, fontSize = 11.sp)
                     }
@@ -849,7 +922,7 @@ fun OralSheet(vm: OralSheetViewModel, model: EditorViewModel, view: ProjectView,
                 }
                 Button(
                     onClick = {
-                        vm.send(model, view, clip, tier, audioMode, res, seam, prevJob, anchor, line, draft, voice)
+                        vm.send(model, view, clip, tier, audioMode, res, seam, prevJob, anchor, line, draft, voice, clipVoice)
                         close()
                     },
                     enabled = ui.signedIn && !ui.sending && job == null && draft.isNotBlank(),
