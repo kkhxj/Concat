@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -48,6 +49,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -56,6 +58,8 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
@@ -89,6 +93,21 @@ data class OralCard(val say: String, val act: String)
 data class OralVoice(val id: Long, val name: String, val previewUrl: String)
 
 /**
+ * 后台一枚模型档（12-23 做活：oral_models 一行＝步3 下拉一枚）。
+ * name/note 全是人话（⛔模型名/供应商）；audio=false＝这档没有音频进料口（发 model 路）；
+ * res/resDefault 跟着行走（后台改完 App 下次进抽屉就换，⛔重启）。
+ */
+data class OralModel(
+    val mkey: String,
+    val name: String,
+    val note: String,
+    val audio: Boolean,
+    val seam: Boolean,
+    val res: List<String>,
+    val resDefault: String,
+)
+
+/**
  * 抽屉自己的状态。挑的东西跟着它走（⛔关了就清）：跟换人换背景同一条规矩，
  * 重开抽屉回上一枪的原样（台账 + 本地各兜一层）。
  */
@@ -115,6 +134,8 @@ data class OralUi(
     val promptErr: String? = null,
     // -- 块3 声音 --
     val voices: List<OralVoice> = emptyList(),
+    /** 步3 档清单（12-23：/oral/models 吃 oral_models 表；空＝老服务端，UI 回退内置两档文案）。 */
+    val models: List<OralModel> = emptyList(),
     val playingVoice: Long = 0,
     val mineName: String = "",
     val minePath: String = "",
@@ -197,6 +218,8 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
             val hist = runCatching { io { get("/oral?$q") } }.getOrNull()
             val anc = runCatching { io { get("/oral/anchors") } }.getOrNull()
             val voi = runCatching { io { get("/voices") } }.getOrNull()
+            // 档清单后台可配（12-23）：口新就有，老服务端 404 → null → UI 回退内置两档。
+            val mdl = runCatching { io { get("/oral/models") } }.getOrNull()
             val span = window(clip)
             val nowLine = joinLines(seg?.optJSONArray("lines"), span)
             val charPairs = splitPics(anc?.optJSONArray("items"))
@@ -220,6 +243,7 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
                     canFlag = hist?.optBoolean("cmdFlagConfigured", true) != false,
                     canPrompt = hist?.optBoolean("promptCmdConfigured", true) != false,
                     voices = voices(voi),
+                    models = modelList(mdl),
                     promptText = back?.promptText.orEmpty().ifBlank { it.promptText },
                     // 上一枪是向导打的（secs>0 才认）：干音行直接接回，⛔再花一次试听的钱
                     voiceJob = if (back != null && back.secs > 0.0) back.audio.toLongOrNull() ?: 0L else 0L,
@@ -227,7 +251,9 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
                     prevJob = runCatching { io { findPrevJob(view, clip) } }.getOrDefault(0L),
                 )
             }
-            _ui.value.anchors.forEach { if (it.id > 0) thumb(it.id) }
+            // 12-23 修「图都看不到」：场景图之外，人物图这一排也一起预载（以前只载 anchors，
+            // pickedChar 那格永远灰省略号）。
+            (_ui.value.anchors + _ui.value.chars).forEach { if (it.id > 0) thumb(it.id) }
         }
     }
 
@@ -434,6 +460,8 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
                         else got.optString("err").ifBlank { text(R.string.oral_charAddFail) },
                 )
             }
+            // 12-23 修「＋你的图只有个✓没缩略图」：传成行就立刻把字节拉回来画小图。
+            if (id > 0 && got.optBoolean("ok", false)) thumb(id)
         }
     }
 
@@ -551,7 +579,10 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
             _ui.update { it.copy(error = text(R.string.oral_scriptFail)) }
             return
         }
-        if (now.voiceJob <= 0L) {
+        // 按档行的 audio 标志分流（12-23 可配点）：有音频进料口才走 tts+干音行；
+        // 没有＝model 路（干音行不交，secs 照传只定时长）。清单空＝老服务端＝回退 tts 老行为。
+        val tierAudio = now.models.firstOrNull { it.mkey == tier }?.audio ?: true
+        if (tierAudio && now.voiceJob <= 0L) {
             _ui.update { it.copy(error = text(R.string.oral_needVoiceFirst)) }
             return
         }
@@ -575,8 +606,9 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
                     sha = who.second,
                     from = span.first,
                     to = span.second,
-                    audio = now.voiceJob.toString(),
-                    audioMode = "tts",
+                    // model 路＝不交干音行（音频进料口没有），secs 仍交——平台按它定时长。
+                    audio = if (tierAudio) now.voiceJob.toString() else "",
+                    audioMode = if (tierAudio) "tts" else "model",
                     path = f.absolutePath,
                     mode = "oral",
                     tier = tier,
@@ -601,6 +633,35 @@ class OralSheetViewModel(application: Application) : AndroidViewModel(applicatio
     override fun onCleared() {
         stop()
         super.onCleared()
+    }
+
+    /** /oral/models 回包 → 下拉行（名称/说明/画质清单全吃服务端表，后台改完下次进抽屉就换）；
+     *  口没有（老服务端 404）或对不上 → 空清单 = UI 回退内置两档文案，⛔空下拉。 */
+    private fun modelList(o: JSONObject?): List<OralModel> {
+        val arr = o?.optJSONArray("items") ?: return emptyList()
+        val out = ArrayList<OralModel>()
+        for (i in 0 until arr.length()) {
+            val row = arr.optJSONObject(i) ?: continue
+            val mkey = row.optString("mkey").trim()
+            if (mkey.isEmpty()) continue
+            val rs = ArrayList<String>()
+            row.optJSONArray("res")?.let { a ->
+                for (j in 0 until a.length()) {
+                    val v = a.optString(j).trim().removeSuffix("p")
+                    if (v.isNotEmpty()) rs += v
+                }
+            }
+            out += OralModel(
+                mkey,
+                row.optString("name").ifBlank { mkey },
+                row.optString("note"),
+                row.optBoolean("audio", true),
+                row.optBoolean("seam", false),
+                rs,
+                row.optString("resDefault").trim().removeSuffix("p").ifBlank { "480" },
+            )
+        }
+        return out
     }
 
     private fun voices(o: JSONObject?): List<OralVoice> {
@@ -743,7 +804,9 @@ fun OralSheet(vm: OralSheetViewModel, model: EditorViewModel, view: ProjectView,
     var tierOpen by remember { mutableStateOf(false) }
     var resOpen by remember { mutableStateOf(false) }
     var nowOpen by remember(clip.id) { mutableStateOf(false) }
-    var bigFull by remember(clip.id) { mutableStateOf(false) }
+    // 全屏查看器看的是哪张图（行号；0＝没开）。12-23 人令「图要能放大来看」——
+    // 原来那下点击只是 220→460dp 的假放大，翻不成全屏。
+    var zoom by remember(clip.id) { mutableLongStateOf(0L) }
     val photoPick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         uri?.let { vm.pickPhoto(it) }
     }
@@ -908,9 +971,11 @@ fun OralSheet(vm: OralSheetViewModel, model: EditorViewModel, view: ProjectView,
                     2 -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         // 两张小图进（人物图可换可加，「＋你的图」可选），一句要求，一张大图出
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            // 人物图那格：有图点它进全屏查看（12-23「怎么能够放大来看」）
                             Box(
                                 Modifier.size(64.dp).clip(RoundedCornerShape(10.dp)).background(Palette.surface)
-                                    .border(1.dp, ConcatColors.line, RoundedCornerShape(10.dp)),
+                                    .border(1.dp, ConcatColors.line, RoundedCornerShape(10.dp))
+                                    .clickable(enabled = ui.pickedChar > 0L) { zoom = ui.pickedChar },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 val face = ui.pics[ui.pickedChar]
@@ -919,6 +984,23 @@ fun OralSheet(vm: OralSheetViewModel, model: EditorViewModel, view: ProjectView,
                                         modifier = Modifier.fillMaxWidth(), contentScale = ContentScale.Crop)
                                 } else {
                                     Text(stringResource(R.string.oral_charImg), fontSize = 10.sp, color = Palette.muted, maxLines = 2)
+                                }
+                            }
+                            // 「＋你的图」传成后给一枚缩略图（以前只有一个✓，图根本没露过面）
+                            if (ui.photo > 0L) {
+                                Box(
+                                    Modifier.size(64.dp).clip(RoundedCornerShape(10.dp)).background(Palette.surface)
+                                        .border(1.dp, ConcatColors.accent, RoundedCornerShape(10.dp))
+                                        .clickable { zoom = ui.photo },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    val shot = ui.pics[ui.photo]
+                                    if (shot != null) {
+                                        Image(shot, contentDescription = stringResource(R.string.oral_charAdd),
+                                            modifier = Modifier.fillMaxWidth(), contentScale = ContentScale.Crop)
+                                    } else {
+                                        LinearProgressIndicator(Modifier.size(20.dp))
+                                    }
                                 }
                             }
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -934,7 +1016,7 @@ fun OralSheet(vm: OralSheetViewModel, model: EditorViewModel, view: ProjectView,
                             }
                         }
                         if (charOpen) {
-                            PicRowLite(ui.chars, ui.pickedChar, ui.pics, vm::thumb, vm::setChar)
+                            PicRowLite(ui.chars, ui.pickedChar, ui.pics, vm::thumb, vm::setChar) { zoom = it }
                         }
                         Text(stringResource(R.string.oral_charNote), color = Palette.muted, fontSize = 10.sp)
                         ui.photoErr?.let { Text(it, color = ConcatColors.warn, fontSize = 12.sp) }
@@ -962,9 +1044,9 @@ fun OralSheet(vm: OralSheetViewModel, model: EditorViewModel, view: ProjectView,
                             val big = ui.pics[ui.bigShot]
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Box(
-                                    Modifier.fillMaxWidth().heightIn(max = if (bigFull) 460.dp else 220.dp)
+                                    Modifier.fillMaxWidth().heightIn(max = 220.dp)
                                         .clip(RoundedCornerShape(12.dp)).background(Palette.surface)
-                                        .clickable { bigFull = !bigFull },
+                                        .clickable { zoom = ui.bigShot },
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     when {
@@ -990,28 +1072,53 @@ fun OralSheet(vm: OralSheetViewModel, model: EditorViewModel, view: ProjectView,
                         }
                     }
                     else -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        // 档次＋画质＝下拉（以后接的模型多也只是下拉多一行）；旗舰版没开就置灰
+                        // 档次＋画质＝下拉吃后台表（12-23 可配点：oral_models 一行＝一枚；
+                        // 后台改名/加行/下架，下次进抽屉就变）。老服务端没这个口＝内置两档照旧。
+                        val legacy = listOf(
+                            OralModel("basic", stringResource(R.string.oral_tierBasic),
+                                stringResource(R.string.oral_tierBasicNote), true, false,
+                                listOf("480", "720", "1080"), "480"),
+                            OralModel("flag", stringResource(R.string.oral_tierFlag),
+                                stringResource(R.string.oral_tierFlagNote), true, false,
+                                listOf("480", "720", "1080"), "480"),
+                        )
+                        val tiers = ui.models.ifEmpty { legacy }
+                        val picked = tiers.firstOrNull { it.mkey == tier } ?: tiers.first()
+                        // 通道灯只认内置两档的老账（flag 没配＝置灰）；后台新档没有这盏灯。
+                        val offFlag = picked.mkey == "flag" && !ui.canFlag
+                        // 切档后画质不在新档清单里＝自动落该档默认（⛔传一个那档没有的）
+                        LaunchedEffect(tier, tiers) {
+                            if (picked.res.isNotEmpty() && res !in picked.res) res = picked.resDefault
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Box {
                                 OutlinedButton(onClick = { tierOpen = true }) {
-                                    Text(stringResource(if (tier == "flag") R.string.oral_tierFlag else R.string.oral_tierBasic), fontSize = 13.sp)
+                                    Text(picked.name, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 DropdownMenu(expanded = tierOpen, onDismissRequest = { tierOpen = false }) {
-                                    DropdownMenuItem(
-                                        text = { Text(stringResource(R.string.oral_tierBasic) + " · " + stringResource(R.string.oral_tierBasicNote), fontSize = 12.sp, color = Palette.text) },
-                                        onClick = { tier = "basic"; tierOpen = false },
-                                    )
-                                    DropdownMenuItem(
-                                        enabled = ui.canFlag,
-                                        text = {
-                                            Text(
-                                                stringResource(R.string.oral_tierFlag) + " · " +
-                                                    stringResource(if (ui.canFlag) R.string.oral_tierFlagNote else R.string.oral_tierFlagOff),
-                                                fontSize = 12.sp, color = if (ui.canFlag) Palette.text else Palette.muted,
-                                            )
-                                        },
-                                        onClick = { if (ui.canFlag) { tier = "flag"; tierOpen = false } },
-                                    )
+                                    for (m in tiers) {
+                                        val off = m.mkey == "flag" && !ui.canFlag
+                                        val note = when {
+                                            off -> stringResource(R.string.oral_tierFlagOff)
+                                            m.note.isNotBlank() -> m.note
+                                            m.mkey == "flag" -> stringResource(R.string.oral_tierFlagNote)
+                                            else -> stringResource(R.string.oral_tierBasicNote)
+                                        }
+                                        DropdownMenuItem(
+                                            enabled = !off,
+                                            text = {
+                                                Text(m.name + " · " + note, fontSize = 12.sp,
+                                                    color = if (off) Palette.muted else Palette.text)
+                                            },
+                                            onClick = {
+                                                if (!off) {
+                                                    tier = m.mkey
+                                                    if (m.res.isNotEmpty() && res !in m.res) res = m.resDefault
+                                                    tierOpen = false
+                                                }
+                                            },
+                                        )
+                                    }
                                 }
                             }
                             Box {
@@ -1019,7 +1126,7 @@ fun OralSheet(vm: OralSheetViewModel, model: EditorViewModel, view: ProjectView,
                                     Text(stringResource(R.string.oral_resN, res), fontSize = 13.sp)
                                 }
                                 DropdownMenu(expanded = resOpen, onDismissRequest = { resOpen = false }) {
-                                    for (r in listOf("480", "720", "1080")) {
+                                    for (r in picked.res.ifEmpty { listOf("480", "720", "1080") }) {
                                         DropdownMenuItem(
                                             text = { Text(stringResource(R.string.oral_resN, r), fontSize = 12.sp, color = Palette.text) },
                                             onClick = { res = r; resOpen = false },
@@ -1027,6 +1134,11 @@ fun OralSheet(vm: OralSheetViewModel, model: EditorViewModel, view: ProjectView,
                                     }
                                 }
                             }
+                        }
+                        if (offFlag) Text(stringResource(R.string.oral_tierFlagOff), color = ConcatColors.warn, fontSize = 11.sp)
+                        if (!picked.audio) {
+                            // 这档没有音频进料口（后台行 audio=false）：模型自己念，干音只定时长
+                            Text(stringResource(R.string.oral_tierModelOnly), color = Palette.muted, fontSize = 11.sp)
                         }
                         // 📝 台本：系统写好（进步2 已在后台写），点开可看可改；失败这儿给人重试
                         OutlinedButton(onClick = { scriptOpen = !scriptOpen }) { Text("📝 " + stringResource(R.string.oral_script)) }
@@ -1061,10 +1173,11 @@ fun OralSheet(vm: OralSheetViewModel, model: EditorViewModel, view: ProjectView,
                                 vm.send(model, view, clip, tier, res, if (anchor > 0) anchor else ui.anchorDefault, line, draft)
                                 close()
                             },
-                            enabled = ui.signedIn && !ui.sending && job == null && ui.voiceJob > 0L && draft.isNotBlank(),
+                            enabled = ui.signedIn && !ui.sending && job == null && draft.isNotBlank() &&
+                                (if (picked.audio) ui.voiceJob > 0L else line.trim().isNotBlank()),
                             modifier = Modifier.fillMaxWidth(),
                         ) { Text(stringResource(if (ui.sending) R.string.swap_sending else R.string.oral_go)) }
-                        if (ui.voiceJob <= 0L) {
+                        if (picked.audio && ui.voiceJob <= 0L) {
                             Text(stringResource(R.string.oral_needVoiceFirst), color = Palette.muted, fontSize = 11.sp)
                         }
                     }
@@ -1092,6 +1205,37 @@ fun OralSheet(vm: OralSheetViewModel, model: EditorViewModel, view: ProjectView,
                         Text(stringResource(R.string.oral_needVoiceFirst), color = Palette.muted, fontSize = 11.sp)
                     }
                 }
+            }
+        }
+    }
+    // 全屏查看器（12-23 人令「那个图我都看不到…怎么能放大来看」）：大图/角色格/⤢ 都进这儿。
+    // Dialog 自己一层窗口，⛔被 ToolPanel 抽屉的宽度裁掉。
+    if (zoom > 0L) {
+        LaunchedEffect(zoom) { vm.thumb(zoom) }
+        ZoomViewer(ui.pics[zoom], stringResource(R.string.oral_bigImg)) { zoom = 0L }
+    }
+}
+
+/** 全屏查看器：黑底铺满整屏、图 Fit 居中；点任意处或按返回都关（⛔再叠按钮）。 */
+@Composable
+private fun ZoomViewer(pic: ImageBitmap?, label: String, onDismiss: () -> Unit) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            Modifier.fillMaxSize().background(Color.Black).clickable { onDismiss() },
+            contentAlignment = Alignment.Center,
+        ) {
+            if (pic != null) {
+                Image(
+                    pic,
+                    contentDescription = label,
+                    modifier = Modifier.fillMaxSize().padding(12.dp),
+                    contentScale = ContentScale.Fit,
+                )
+            } else {
+                LinearProgressIndicator(Modifier.size(28.dp))
             }
         }
     }
@@ -1134,7 +1278,7 @@ private fun exprRes(k: String): Int = when (k) {
 /** 场景图横滑格（SwapScene 那张 PicRow 是私有的，照同一个样子来；id 0＝一句人话「用默认」）。 */
 @Composable
 private fun PicRowLite(pics: List<ScenePic>, selected: Long, thumbs: Map<Long, ImageBitmap>,
-                       onLoad: (Long) -> Unit, onPick: (Long) -> Unit) {
+                       onLoad: (Long) -> Unit, onPick: (Long) -> Unit, onZoom: (Long) -> Unit) {
     LaunchedEffect(pics.map { it.id }) { pics.forEach { if (it.id > 0) onLoad(it.id) } }
     Row(
         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -1162,7 +1306,15 @@ private fun PicRowLite(pics: List<ScenePic>, selected: Long, thumbs: Map<Long, I
                             contentScale = ContentScale.Crop,
                         )
                         word -> Text(pic.name, fontSize = 10.sp, color = Palette.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        else -> Text("…", color = Palette.muted, fontSize = 14.sp)
+                        else -> LinearProgressIndicator(Modifier.size(18.dp))
+                    }
+                    // 角上⤢：点小图＝选中，点角标＝进全屏查看（12-23 人令图要看得清）
+                    if (!word && painted != null) {
+                        Text(
+                            "⤢", fontSize = 11.sp, color = Palette.text,
+                            modifier = Modifier.align(Alignment.TopEnd).clip(RoundedCornerShape(6.dp))
+                                .background(Palette.raised).clickable { onZoom(pic.id) }.padding(horizontal = 4.dp),
+                        )
                     }
                 }
                 if (!word) {

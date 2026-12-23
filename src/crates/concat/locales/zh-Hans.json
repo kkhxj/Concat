@@ -1640,6 +1640,7 @@
   "oral.tapBig": "点开看大",
   "oral.skipScene": "不生成也行——直接拿原画面重拍",
   "oral.tierFlagOff": "暂未开放",
+  "oral.tierModelOnly": "这一档由大模型自己念台词——你试听的那条声音只用来定时长。",
   "oral.script": "拍摄台本",
   "oral.scriptNote": "系统已写好，可直接开；点开可改",
   "oral.scriptFail": "台本没写成——到这儿点重试",

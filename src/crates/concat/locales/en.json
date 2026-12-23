@@ -1646,6 +1646,7 @@
   "oral.tapBig": "Tap to enlarge",
   "oral.skipScene": "Skip it - reshoot with the original scene",
   "oral.tierFlagOff": "not open yet",
+  "oral.tierModelOnly": "This tier has the model speak the line itself - the take you auditioned only sets the length.",
   "oral.script": "Shooting script",
   "oral.scriptNote": "Written for you - run as is, or open to edit",
   "oral.scriptFail": "The script didn't come out - retry here",
