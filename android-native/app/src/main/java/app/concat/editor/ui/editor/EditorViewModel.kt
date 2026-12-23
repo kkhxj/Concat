@@ -698,7 +698,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     private fun modeOf(clipId: String): String =
         _ui.value.swaps[clipId]?.request?.mode.orEmpty().ifBlank { "swap" }
     private fun shotFile(clipId: String, job: Long): File =
-        File(app.mediaDir, "${'$'}{shotBase(modeOf(clipId))}-${'$'}job.mp4")
+        File(app.mediaDir, "${shotBase(modeOf(clipId))}-$job.mp4")
 
     /**
      * 「无缝衔接上一段」找上一段（12-20 人令）：同一条视频轨上、排在这格**前面**的最近一格，
@@ -742,7 +742,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             if (view != null) {
                 val row = (runCatching {
                     withContext(Dispatchers.IO) {
-                        ZxAuth.get("/${'$'}{shotBase(request.mode)}/mine")
+                        ZxAuth.get("/${shotBase(request.mode)}/mine")
                     }.optJSONArray("jobs")
                 }.getOrNull()?.let { rows ->
                     (0 until rows.length()).asSequence().mapNotNull { rows.optJSONObject(it) }.firstOrNull {
@@ -808,7 +808,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             // A refusal comes back as an answer, not as a thrown-away ask: the ledger line
             // the platform wrote (太短 / 超过一次能换的秒数 / 素材不在平台) is the sentence to show.
             val answer = runCatching {
-                withContext(Dispatchers.IO) { ZxAuth.post("/${'$'}{shotBase(req.mode)}", body) }
+                withContext(Dispatchers.IO) { ZxAuth.post("/${shotBase(req.mode)}", body) }
             }.getOrElse { why ->
                 if (why is CancellationException) throw why
                 JSONObject().put("err", why.message ?: t(R.string.swap_didNotWork))
