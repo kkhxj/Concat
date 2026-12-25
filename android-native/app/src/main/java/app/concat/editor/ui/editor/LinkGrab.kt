@@ -379,8 +379,12 @@ class ZxGrabViewModel(application: Application) : AndroidViewModel(application) 
 
 /** Which way the 媒体 tool goes: the phone's own files, or a link the platform fetches. */
 @Composable
-fun MediaChoiceSheet(onLocal: () -> Unit, onLink: () -> Unit, onClose: () -> Unit) {
+fun MediaChoiceSheet(onLocal: () -> Unit, onLink: () -> Unit, onClose: () -> Unit, onWiz: (() -> Unit)? = null) {
     ToolPanel(stringResource(R.string.grab_choose), onClose = onClose, scroll = false) {
+        // 口播项目（12-26 人令六步向导）：加素材第一选择就是向导，一键出成片；本地/链接照旧留着能用。
+        if (onWiz != null) {
+            Button(onClick = onWiz, modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)) { Text("数字人口播：一键生成") }
+        }
         Button(onClick = onLocal, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.grab_fromPhone)) }
         OutlinedButton(onClick = onLink, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.grab_fromLink)) }
         Text(stringResource(R.string.grab_chooseHint), color = Palette.muted, fontSize = 11.sp)

@@ -69,7 +69,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.concat.editor.api.ProjectInfo
+import app.concat.editor.api.ZxAuth
 import app.concat.editor.concat
+import app.concat.editor.ui.editor.WizProject
 import app.concat.editor.ui.components.ChoiceChip
 import app.concat.editor.ui.components.ConcatIcon
 import app.concat.editor.ui.components.IconAction
@@ -158,10 +160,25 @@ class ProjectsViewModel(application: Application) : AndroidViewModel(application
         return ProjectCard(info, image, duration, bytes)
     }
 
-    fun create(name: String, aspect: Aspect, onOpen: (String) -> Unit) {
+    /**
+     * 建项目（12-26 人令加类型）：本地建完顺手给平台台账盖个类型章（/project/stamp，
+     * pkey＝手机铸的 UUID [[ledger-cloud-1220]] 口径）。盖章失败只记本地类型、⛔拦住建项目。
+     */
+    fun create(name: String, aspect: Aspect, ptype: String, onOpen: (String) -> Unit) {
         viewModelScope.launch {
             try {
                 val path = app.api.createProject(app.projectsDir.absolutePath, name.trim(), aspect.width, aspect.height, 30)
+                withContext(Dispatchers.IO) {
+                    WizProject.setKind(app, path, ptype)
+                    if (ZxAuth.token().isNotBlank()) {
+                        runCatching {
+                            ZxAuth.post(
+                                "/project/stamp",
+                                JSONObject().put("pkey", WizProject.pkey(app, path)).put("name", name.trim()).put("ptype", ptype),
+                            )
+                        }
+                    }
+                }
                 onOpen(path)
             } catch (error: Exception) {
                 _ui.update { it.copy(message = error.message) }
@@ -338,9 +355,10 @@ fun ProjectsScreen(
     creating?.let { tool ->
         NewProjectDialog(
             onDismiss = { creating = null },
-            onCreate = { name, aspect ->
+            onCreate = { name, aspect, ptype ->
                 creating = null
-                model.create(name, aspect) { path -> onOpen(path, tool.ifEmpty { null }) }
+                // 口播项目建完直接拉起六步向导（人令「加素材变成向导」）；短剧先占类型。
+                model.create(name, aspect, ptype) { path -> onOpen(path, tool.ifEmpty { if (ptype == "oral") "wiz" else null }) }
             },
         )
     }
@@ -528,12 +546,14 @@ private fun openedLabel(openedAt: Long): String {
 }
 
 @Composable
-private fun NewProjectDialog(onDismiss: () -> Unit, onCreate: (String, Aspect) -> Unit) {
+private fun NewProjectDialog(onDismiss: () -> Unit, onCreate: (String, Aspect, String) -> Unit) {
     // A name of its own by default: a second "Untitled" would be refused as a folder that exists.
     val initial = stringResource(R.string.phoneProjects_defaultName, SimpleDateFormat("MMM d HH.mm", Locale.getDefault()).format(Date()))
     val untitled = stringResource(R.string.phoneProjects_untitled)
     var name by remember { mutableStateOf(initial) }
     var aspect by remember { mutableStateOf(Aspect.Portrait) }
+    // 类型二选一（12-26 人令）：默认数字人口播；短剧只占位，功能后做。
+    var ptype by remember { mutableStateOf("oral") }
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = ConcatColors.launchRaised,
@@ -542,6 +562,11 @@ private fun NewProjectDialog(onDismiss: () -> Unit, onCreate: (String, Aspect) -
             Column(verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
                 OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true, label = { Text(stringResource(R.string.common_name)) })
                 Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                    ChoiceChip("数字人口播", selected = ptype == "oral", onClick = { ptype = "oral" })
+                    ChoiceChip("短剧", selected = ptype == "drama", onClick = { ptype = "drama" })
+                }
+                if (ptype == "drama") Text("短剧功能后做，先把类型占住", style = ConcatType.caption, color = ConcatColors.fgDim)
+                Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
                     for (option in Aspect.entries) {
                         ChoiceChip(option.label, selected = aspect == option, onClick = { aspect = option })
                     }
@@ -549,7 +574,7 @@ private fun NewProjectDialog(onDismiss: () -> Unit, onCreate: (String, Aspect) -
                 Text("30 fps", style = ConcatType.caption, color = ConcatColors.fgDim)
             }
         },
-        confirmButton = { TextButton(onClick = { onCreate(name.ifBlank { untitled }, aspect) }) { Text(stringResource(R.string.start_create)) } },
+        confirmButton = { TextButton(onClick = { onCreate(name.ifBlank { untitled }, aspect, ptype) }) { Text(stringResource(R.string.start_create)) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } },
     )
 }
