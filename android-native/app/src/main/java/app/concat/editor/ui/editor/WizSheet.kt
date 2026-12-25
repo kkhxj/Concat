@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -117,6 +118,7 @@ internal data class WizUi(
     val srcErr: String? = null,
     val link: String = "",
     val manual: Boolean = false,
+    val manualText: String = "",              // 手动稿：文本存 VM，⛔存 composable 局部（底部钉住的按钮读不到）
     val draftBusy: Boolean = false,
     val draft: String = "",
     val draftErr: String? = null,
@@ -252,6 +254,7 @@ class WizSheetViewModel(application: Application) : AndroidViewModel(application
 
     fun step(n: Int) { _ui.update { it.copy(step = n) } }
     fun setLink(t: String) { _ui.update { it.copy(link = t) } }
+    fun setManualText(t: String) { _ui.update { it.copy(manualText = t) } }
 
     // ── ① 稿子来源三选一 ─────────────────────────────────────────────────────
     /** 手机选的视频 → 传平台 → 识别成文字（服务端 /oralwiz/asr：私有桶中转→即删）。 */
@@ -511,108 +514,117 @@ class WizSheetViewModel(application: Application) : AndroidViewModel(application
 
 private val STEPS = listOf("稿子", "改写", "声音", "场景", "生成", "进度")
 
+/**
+ * 六步向导。布局死规矩（12-26 装机反馈「下一步按钮看不到就没法往下走」）：
+ * 步进条钉顶、内容自己滚（weight 吃剩余高度）、**每步的主操作钉在抽屉最底下**——
+ * 内容再长也滚不掉按钮，主按钮永远一眼可见。
+ */
 @Composable
 fun WizSheet(vm: WizSheetViewModel, editor: EditorViewModel, projectPath: String, onDismiss: () -> Unit) {
     val ui by vm.ui.collectAsState()
     LaunchedEffect(Unit) { vm.load() }
     val context = LocalContext.current
 
-    ToolPanel("数字人口播向导", onClose = onDismiss, scroll = false, padding = PaddingValues(0.dp)) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp).verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(10.dp)) {
-
-            // 步进条（step 0/1 都算「稿子」这一格；6＝进度那格）
-            val cur = if (ui.step <= 1) 0 else ui.step - 1
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                for ((n, label) in STEPS.withIndex()) {
-                    val on = cur == n
-                    val passed = cur > n
-                    Box(
-                        Modifier.weight(1f).clip(RoundedCornerShape(6.dp))
-                            .background(if (on) ConcatColors.accent.copy(alpha = .22f) else if (passed) ConcatColors.green.copy(alpha = .14f) else ConcatColors.fgDim.copy(alpha = .08f))
-                            .padding(vertical = 6.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(label, fontSize = 10.sp, fontWeight = if (on) FontWeight.Bold else FontWeight.Normal,
-                            color = if (on) ConcatColors.accent else ConcatColors.fgMuted)
-                    }
-                }
-            }
-
-            if (!ui.signedIn) {
-                Text("先去登录（设置→账号），回来就能接着做。", color = ConcatColors.warn, fontSize = 12.sp)
-                return@Column
-            }
-
-            when (ui.step) {
-                0, 1 -> StepSource(vm, ui)
-                2 -> StepDraft(vm, ui)
-                3 -> StepVoice(vm, ui)
-                4 -> StepScene(vm, ui)
-                5 -> StepGo(vm, ui, projectPath)
-                6 -> StepWait(vm, ui, editor, context)
-            }
-        }
-    }
-}
-
-@Composable
-private fun StepSource(vm: WizSheetViewModel, ui: WizUi) {
-    if (ui.step == 1 || ui.manual) {
-        Text("手动填写：把你想说的写下来（意思对就行，后面帮你改成口播稿）。", fontSize = 12.sp, color = ConcatColors.fgMuted)
-        var text by remember { mutableStateOf(ui.srcText) }
-        OutlinedTextField(value = text, onValueChange = { text = it },
-            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), minLines = 6, maxLines = 14,
-            placeholder = { Text("例：我们店做装修的，想拍短视频获客……", fontSize = 12.sp) })
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { vm.step(0) }) { Text("换来源") }
-            Button(onClick = { vm.fromManual(text) }) { Text("下一步：帮我改写") }
-        }
-        return
-    }
-    Text("① 稿子从哪来？", fontSize = 14.sp, fontWeight = FontWeight.Bold)
-    val ctxHere = LocalContext.current
+    // 选视频器装在最顶层：第①步的卡片点它，以后底部按钮也点它。
     val pick = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia(),
     ) { uri ->
         uri ?: return@rememberLauncherForActivityResult
-        val f = File(ctxHere.cacheDir, "wiz-src.mp4")
-        try { ctxHere.contentResolver.openInputStream(uri)?.use { i -> f.outputStream().use { i.copyTo(it) } } } catch (_: Exception) { }
+        val f = File(context.cacheDir, "wiz-src.mp4")
+        try { context.contentResolver.openInputStream(uri)?.use { i -> f.outputStream().use { i.copyTo(it) } } } catch (_: Exception) { }
         if (f.isFile && f.length() > 0) vm.fromVideo(f)
     }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-                .border(1.dp, ConcatColors.fgDim.copy(alpha = .3f), RoundedCornerShape(10.dp))
-                .clickable(enabled = !ui.srcBusy) {
-                    pick.launch(androidx.activity.result.PickVisualMediaRequest(
-                        androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.VideoOnly))
-                }.padding(12.dp),
-        ) {
-            Column {
-                Text("从手机选一个视频", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                Text("选完自动听写里面的话，变成稿子", fontSize = 11.sp, color = ConcatColors.fgMuted)
+    val pickVideo = {
+        pick.launch(androidx.activity.result.PickVisualMediaRequest(
+            androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.VideoOnly))
+    }
+
+    ToolPanel("数字人口播向导", onClose = onDismiss, scroll = false, padding = PaddingValues(0.dp)) {
+        // 步进条（step 0/1 都算「稿子」这一格；6＝进度那格）
+        val cur = if (ui.step <= 1) 0 else ui.step - 1
+        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            for ((n, label) in STEPS.withIndex()) {
+                val on = cur == n
+                val passed = cur > n
+                Box(
+                    Modifier.weight(1f).clip(RoundedCornerShape(6.dp))
+                        .background(if (on) ConcatColors.accent.copy(alpha = .22f) else if (passed) ConcatColors.green.copy(alpha = .14f) else ConcatColors.fgDim.copy(alpha = .08f))
+                        .padding(vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(label, fontSize = 10.sp, fontWeight = if (on) FontWeight.Bold else FontWeight.Normal,
+                        color = if (on) ConcatColors.accent else ConcatColors.fgMuted)
+                }
             }
         }
-        Row(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-                .border(1.dp, ConcatColors.fgDim.copy(alpha = .3f), RoundedCornerShape(10.dp))
-                .clickable(enabled = !ui.srcBusy) { vm.fromLink() }
-                .padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text("贴一个链接下载", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                Text("抖音/B站/小红书都行，下完自动听写", fontSize = 11.sp, color = ConcatColors.fgMuted)
-                OutlinedTextField(
-                    value = ui.link, onValueChange = { t -> vm.setLink(t) },
-                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp), singleLine = true,
-                    placeholder = { Text("https://…", fontSize = 12.sp) })
-            }
+
+        if (!ui.signedIn) {
+            Text("先去登录（设置→账号），回来就能接着做。", color = ConcatColors.warn, fontSize = 12.sp,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp))
+            return@ToolPanel
         }
-        OutlinedButton(onClick = { vm.step(1) }, enabled = !ui.srcBusy) { Text("手动填写口播稿") }
-        if (ui.srcBusy) JobProgress(ui.srcStage.ifBlank { "处理中" }, 0f)
+
+        Column(
+            Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            when (ui.step) {
+                0, 1 -> StepSource(vm, ui, pickVideo)
+                2 -> StepDraft(vm, ui)
+                3 -> StepVoice(vm, ui)
+                4 -> StepScene(vm, ui)
+                5 -> StepGo(vm, ui)
+                6 -> StepWait(vm, ui)
+            }
+            Spacer(Modifier.height(6.dp))
+        }
+
+        WizFoot(vm, ui, editor, projectPath, Modifier.fillMaxWidth().padding(horizontal = 14.dp).padding(top = 6.dp, bottom = 16.dp))
+    }
+}
+
+/** 来源三选一。链接放第一个（最顺手）；「下一步」不在这里——在底部钉着。 */
+@Composable
+private fun StepSource(vm: WizSheetViewModel, ui: WizUi, pickVideo: () -> Unit) {
+    if (ui.step == 1) {
+        Text("手写：把你想说的写下来（意思对就行，后面帮你改成口播稿）。", fontSize = 12.sp, color = ConcatColors.fgMuted)
+        OutlinedTextField(value = ui.manualText, onValueChange = { vm.setManualText(it) },
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), minLines = 6, maxLines = 14,
+            placeholder = { Text("例：我们店做装修的，想拍短视频获客……", fontSize = 12.sp) })
+        OutlinedButton(onClick = { vm.step(0) }, enabled = !ui.srcBusy) { Text("换个来源") }
         ui.srcErr?.let { Text(it, color = ConcatColors.danger, fontSize = 12.sp) }
+        return
+    }
+    Text("① 稿子从哪来？三选一", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+            .border(1.dp, ConcatColors.accent.copy(alpha = .45f), RoundedCornerShape(10.dp)).padding(12.dp),
+    ) {
+        Text("贴一个链接下载", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+        Text("抖音/B站/小红书都行——整段「复制打开抖音…」口令直接粘，不用剪链接", fontSize = 11.sp, color = ConcatColors.fgMuted)
+        OutlinedTextField(
+            value = ui.link, onValueChange = { t -> vm.setLink(t) },
+            modifier = Modifier.fillMaxWidth().padding(top = 6.dp), singleLine = true,
+            placeholder = { Text("https://…", fontSize = 12.sp) })
+    }
+    SourceCard("从手机选一个视频", "选完自动听写里面的话，变成稿子", enabled = !ui.srcBusy, onClick = pickVideo)
+    SourceCard("手动填写口播稿", "不参考任何片子，自己写", enabled = !ui.srcBusy, onClick = { vm.step(1) })
+    if (ui.srcBusy) JobProgress(ui.srcStage.ifBlank { "处理中" }, 0f)
+    ui.srcErr?.let { Text(it, color = ConcatColors.danger, fontSize = 12.sp) }
+}
+
+@Composable
+private fun SourceCard(title: String, sub: String, enabled: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+            .border(1.dp, ConcatColors.fgDim.copy(alpha = .3f), RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled) { onClick() }.padding(12.dp),
+    ) {
+        Column {
+            Text(title, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+            Text(sub, fontSize = 11.sp, color = ConcatColors.fgMuted)
+        }
     }
 }
 
@@ -621,10 +633,7 @@ private fun StepDraft(vm: WizSheetViewModel, ui: WizUi) {
     Text("② 改成口播稿（意思不变，排比短句，分好镜）", fontSize = 14.sp, fontWeight = FontWeight.Bold)
     Text(ui.srcText.take(60) + (if (ui.srcText.length > 60) "…" else ""), fontSize = 11.sp, color = ConcatColors.fgDim, maxLines = 2)
     if (ui.draftBusy) { JobProgress("改写中（几十秒）", 0f); return }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(onClick = { vm.backToSource() }) { Text("改稿子") }
-        Button(onClick = { vm.doRewrite() }) { Text(if (ui.draft.isBlank()) "帮我改写" else "再改一遍") }
-    }
+    OutlinedButton(onClick = { vm.backToSource() }) { Text("改稿子（回上一步）") }
     ui.draftErr?.let { Text(it, color = ConcatColors.danger, fontSize = 12.sp) }
     if (ui.draft.isNotBlank()) {
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(ConcatColors.fgDim.copy(alpha = .06f)).padding(12.dp),
@@ -632,12 +641,9 @@ private fun StepDraft(vm: WizSheetViewModel, ui: WizUi) {
             Text("改好的稿子：", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             Text(ui.draft, fontSize = 13.sp)
             if (ui.cut.isNotEmpty()) Text("删掉的：" + ui.cut.joinToString("、"), fontSize = 11.sp, color = ConcatColors.fgDim)
-            Text("分成 ${ui.segs.size} 段，每段一个动作。不对就改，改完点「再改一遍」。", fontSize = 11.sp, color = ConcatColors.fgMuted)
+            Text("分成 ${ui.segs.size} 段，每段一个动作。不对就点下面「再改一遍」。", fontSize = 11.sp, color = ConcatColors.fgMuted)
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Spacer(Modifier.weight(1f))
-            Button(onClick = { vm.step(3) }) { Text("没问题，去配音") }
-        }
+        OutlinedButton(onClick = { vm.doRewrite() }) { Text("再改一遍") }
     }
 }
 
@@ -688,16 +694,12 @@ private fun StepVoice(vm: WizSheetViewModel, ui: WizUi) {
             }
         }
     }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(onClick = { vm.step(2) }) { Text("回改稿") }
-        Spacer(Modifier.weight(1f))
-        Button(onClick = { vm.step(4) }, enabled = ui.segs.isNotEmpty() && ui.segs.all { it.audio.isNotBlank() }) { Text("下一步：选场景") }
-    }
+    OutlinedButton(onClick = { vm.step(2) }) { Text("回改稿") }
 }
 
 @Composable
 private fun StepScene(vm: WizSheetViewModel, ui: WizUi) {
-    Text("④ 场景：挑人物和背景（平台预设，后面可以自己传照片再升级）", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+    Text("④ 场景：挑人物和背景（平台预设，只能选不能改）", fontSize = 14.sp, fontWeight = FontWeight.Bold)
     Text("人物", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
         ui.chars.forEach { c ->
@@ -714,15 +716,11 @@ private fun StepScene(vm: WizSheetViewModel, ui: WizUi) {
         }
         if (ui.scenes.isEmpty()) Text("（清单空着）", fontSize = 11.sp, color = ConcatColors.fgDim)
     }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(onClick = { vm.step(3) }) { Text("回配音") }
-        Spacer(Modifier.weight(1f))
-        Button(onClick = { vm.step(5) }, enabled = ui.charId > 0 || ui.sceneId > 0) { Text("下一步：生成") }
-    }
+    OutlinedButton(onClick = { vm.step(3) }) { Text("回配音") }
 }
 
 @Composable
-private fun StepGo(vm: WizSheetViewModel, ui: WizUi, projectPath: String) {
+private fun StepGo(vm: WizSheetViewModel, ui: WizUi) {
     Text("⑤ 生成", fontSize = 14.sp, fontWeight = FontWeight.Bold)
     val total = ui.segs.sumOf { it.sec }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -735,15 +733,11 @@ private fun StepGo(vm: WizSheetViewModel, ui: WizUi, projectPath: String) {
         }
     }
     ui.jobErr?.let { Text(it, color = ConcatColors.danger, fontSize = 12.sp) }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(onClick = { vm.step(4) }) { Text("回场景") }
-        Spacer(Modifier.weight(1f))
-        Button(onClick = { vm.submit(projectPath) }) { Text("开始生成（不用守着）") }
-    }
+    OutlinedButton(onClick = { vm.step(4) }) { Text("回场景") }
 }
 
 @Composable
-private fun StepWait(vm: WizSheetViewModel, ui: WizUi, editor: EditorViewModel, context: Context) {
+private fun StepWait(vm: WizSheetViewModel, ui: WizUi) {
     Text("⑥ 生成中", fontSize = 14.sp, fontWeight = FontWeight.Bold)
     val stage = when {
         ui.done -> "好了！"
@@ -758,13 +752,43 @@ private fun StepWait(vm: WizSheetViewModel, ui: WizUi, editor: EditorViewModel, 
     Text("一共 ${ui.segs.size} 段，一段几分钟。锁屏、切出去都不耽误——回来这里接着看。", fontSize = 11.sp, color = ConcatColors.fgMuted)
     ui.jobErr?.let { Text(it, color = ConcatColors.danger, fontSize = 12.sp) }
     if (ui.done) {
-        var placed by remember { mutableStateOf(false) }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = {
-                vm.fetchOut { f -> if (f != null) { editor.placeFetched(f.absolutePath, "口播成片"); placed = true } }
-            }, enabled = !placed) { Text(if (placed) "已放到时间轴" else "放到时间轴") }
-            OutlinedButton(onClick = { vm.ui.update { g -> g.copy(done = false, step = 0, jobId = 0, segs = emptyList(), draft = "", srcText = "") } }) { Text("再来一条") }
+        OutlinedButton(onClick = {
+            vm.ui.update { g -> g.copy(done = false, step = 0, jobId = 0, segs = emptyList(), draft = "", srcText = "", manualText = "", link = "") }
+        }) { Text("再来一条") }
+    }
+}
+
+/** 每步的主操作钉死在抽屉底部——内容再长也滚不掉（12-26 人反馈的根修）。 */
+@Composable
+private fun WizFoot(vm: WizSheetViewModel, ui: WizUi, editor: EditorViewModel, projectPath: String, modifier: Modifier) {
+    val primary = modifier
+    val wide = Modifier.fillMaxWidth()
+    when (ui.step) {
+        0 -> Button(onClick = { vm.fromLink() }, enabled = !ui.srcBusy && ui.link.isNotBlank(), modifier = primary.then(wide)) {
+            Text(if (ui.srcBusy) "听写中…（可关向导，回来接着看）" else "⬇ 下载这个链接，听写成稿")
         }
-        if (placed) Text("成片已放到时间轴末尾，可以直接播/剪/导出。", fontSize = 12.sp, color = ConcatColors.green)
+        1 -> Button(onClick = { vm.fromManual(ui.manualText) }, enabled = !ui.srcBusy && ui.manualText.isNotBlank(), modifier = primary.then(wide)) {
+            Text("下一步：帮我改写成口播稿")
+        }
+        2 -> when {
+            ui.draftBusy -> Button(onClick = { }, enabled = false, modifier = primary.then(wide)) { Text("改写中（几十秒）…") }
+            ui.draft.isBlank() -> Button(onClick = { vm.doRewrite() }, modifier = primary.then(wide)) { Text("帮我改写成口播稿") }
+            else -> Button(onClick = { vm.step(3) }, modifier = primary.then(wide)) { Text("没问题，下一步：配音") }
+        }
+        3 -> Button(onClick = { vm.step(4) }, enabled = ui.segs.isNotEmpty() && ui.segs.all { it.audio.isNotBlank() }, modifier = primary.then(wide)) {
+            Text("下一步：选场景（${ui.segs.count { it.audio.isNotBlank() }}/${ui.segs.size} 段有声音）")
+        }
+        4 -> Button(onClick = { vm.step(5) }, enabled = ui.charId > 0 || ui.sceneId > 0, modifier = primary.then(wide)) { Text("下一步：生成") }
+        5 -> Button(onClick = { vm.submit(projectPath) }, enabled = !ui.srcBusy, modifier = primary.then(wide)) { Text("开始生成（不用守着）") }
+        6 -> {
+            var placed by remember(ui.jobId) { mutableStateOf(false) }
+            when {
+                ui.done -> Button(onClick = {
+                    vm.fetchOut { f -> if (f != null) { editor.placeFetched(f.absolutePath, "口播成片"); placed = true } }
+                }, enabled = !placed, modifier = primary.then(wide)) { Text(if (placed) "✓ 已放到时间轴" else "放到时间轴") }
+                ui.jobStatus == "failed" -> Button(onClick = { vm.backToSource() }, modifier = primary.then(wide)) { Text("回去看看稿子") }
+                else -> Button(onClick = { }, enabled = false, modifier = primary.then(wide)) { Text("生成中… 可关向导去忙别的") }
+            }
+        }
     }
 }
