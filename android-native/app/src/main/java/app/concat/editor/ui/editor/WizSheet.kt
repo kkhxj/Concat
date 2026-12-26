@@ -27,14 +27,18 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -651,6 +655,7 @@ class WizSheetViewModel(application: Application) : AndroidViewModel(application
     // ── 试听（zx.28）：放刚配好的干音，放完/出错自己灭灯——同配音台 Oral 的放法 ──
     private var player: MediaPlayer? = null
     private var takeJob: Job? = null
+    private var takeTag: Int = -1          // 这条 player 是谁（-3＝整条，进度条只认它）
 
     /**
      * tag＝段号（1 起）、-2（音色试听）、-3（整条）。
@@ -665,6 +670,7 @@ class WizSheetViewModel(application: Application) : AndroidViewModel(application
         if (url.isBlank()) return
         val job = Job()
         takeJob = job
+        takeTag = tag
         _ui.update { it.copy(playSeg = tag) }      // 先亮灯＝「在取音」，⛔让人对着一动不动的 ▶ 连点
         viewModelScope.launch(job) {
             val f = runCatching { io {
@@ -691,9 +697,22 @@ class WizSheetViewModel(application: Application) : AndroidViewModel(application
     fun stopTake() {
         takeJob?.cancel()
         takeJob = null
+        takeTag = -1
         player?.let { runCatching { if (it.isPlaying) it.stop(); it.release() } }
         player = null
         _ui.update { it.copy(playSeg = -1) }
+    }
+
+    // ── zx.32 整条试听进度条（人令「我听过了，我再回头再听一听」）：只认整条（tag -3）的 player ──
+    fun takePosMs(): Int = player?.let { runCatching { it.currentPosition }.getOrDefault(0) } ?: 0
+    fun takeDurMs(): Int = player?.let { runCatching { it.duration }.getOrDefault(0) } ?: 0
+
+    /** 拖进度条＝定位并接着播；放完的自然停 player 还在（⛔release），回拖也能从这里接。 */
+    fun seekTake(ms: Int) {
+        if (takeTag != -3) return
+        val p = player ?: return
+        runCatching { p.seekTo(ms.coerceIn(0, takeDurMs())); p.start() }
+            .onSuccess { _ui.update { it.copy(playSeg = -3) } }
     }
 
     /** 音色试听：拿选中的嗓子配一句固定的话自动放（⛔加新付费口——就是配音同一个 /voicejobs）。 */
@@ -870,8 +889,10 @@ private fun StepText(vm: WizSheetViewModel, ui: WizUi) {
 }
 
 /**
- * ③ 配音（zx.30 人令「一口气配⛔逐条拼」）：整篇一次进一把嗓子，出片后服务端按句切段回填。
- * 词要改回②的框改——改字＝声音作废，回②改完再配（⛔这页再摆逐段重配钮）。
+ * ③ 配音（zx.30「一口气配⛔逐条拼」＋zx.32 人令「⛔那么多框那么多按钮」）：
+ * 下拉选音色 → 一个配音钮 → **一张整条播放卡（▶/■＋进度条＋时间）**，听完再走。
+ * 逐段卡撤了——切段数据照旧回填（④定场景/动作、submit 认 sha 都要用），只是⛔摆出来。
+ * 词要改回②的框改——改字＝声音作废，回②改完再配。
  */
 @Composable
 private fun StepVoice(vm: WizSheetViewModel, ui: WizUi) {
@@ -888,21 +909,27 @@ private fun StepVoice(vm: WizSheetViewModel, ui: WizUi) {
             == android.content.pm.PackageManager.PERMISSION_GRANTED
         ) vm.startFullRec() else { pending = true; askMic.launch(android.Manifest.permission.RECORD_AUDIO) }
     }
-    Text("③ 配音：整篇一口气出一条", fontSize = 14.sp, fontWeight = FontWeight.Bold)
-    Text("AI 一次念完（音调、停顿整体统筹），出来再按句切段；要改词就回上一步改稿，改完声音要重配。",
+    Text("③ 配音：整篇一口气出一条、整段来听", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+    Text("下拉选音色 → 配音（或自己录整篇）→ 拖进度条从头听到尾；要改词回上一步改稿，改完声音要重配。",
         fontSize = 11.sp, color = ConcatColors.fgMuted)
-    // zx.28 人令：向导只留沐遥在用的一把（白名单在 app_config.wiz_voice_ids，后面要再加＝改配置⛔出包）＋试听闸
-    if (ui.voices.size <= 1) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("音色：" + (ui.voices.firstOrNull()?.name ?: "平台定档那把"), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            OutlinedButton(onClick = { vm.auditionVoice() }, enabled = ui.voiceSel > 0 && !ui.draftBusy) {
-                Text(if (ui.draftBusy) "试听制作中…" else if (ui.playSeg == -2) "■ 停" else "▶ 试听嗓子")
+    // zx.32 人令「下拉菜单选个音色」：白名单在 app_config.wiz_voice_ids，以后加嗓子＝改配置⛔出包
+    var vMenu by remember { mutableStateOf(false) }
+    val vName = ui.voices.firstOrNull { it.id == ui.voiceSel }?.name
+        ?: ui.voices.firstOrNull()?.name ?: "平台定档那把"
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Box {
+            OutlinedButton(onClick = { if (ui.voices.isNotEmpty()) vMenu = true }) {
+                Text("音色：${vName.take(12)} ▾", fontSize = 12.sp, maxLines = 1)
+            }
+            DropdownMenu(expanded = vMenu, onDismissRequest = { vMenu = false }) {
+                ui.voices.forEach { v ->
+                    DropdownMenuItem(text = { Text(v.name, fontSize = 13.sp) },
+                        onClick = { vm.setVoice(v.id); vMenu = false })
+                }
             }
         }
-    } else Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-        ui.voices.take(6).forEach { v ->
-            FilterChip(selected = ui.voiceSel == v.id, onClick = { vm.setVoice(v.id) },
-                label = { Text(v.name.take(6), fontSize = 11.sp, maxLines = 1) })
+        OutlinedButton(onClick = { vm.auditionVoice() }, enabled = ui.voiceSel > 0 && !ui.draftBusy) {
+            Text(if (ui.draftBusy) "试听制作中…" else if (ui.playSeg == -2) "■ 停" else "▶ 试听嗓子", fontSize = 12.sp)
         }
     }
     val wholeChars = ui.segs.sumOf { it.text.trim().length }
@@ -918,31 +945,41 @@ private fun StepVoice(vm: WizSheetViewModel, ui: WizUi) {
     }
     if (ui.fullBusy) JobProgress(if (ui.recSeg == -9) "录完了，正在上传按句切段…" else "整篇配音＋按句切段（几十秒）…", 0f)
     ui.fullErr?.let { Text(it, color = ConcatColors.danger, fontSize = 12.sp) }
+    // zx.32 人令「整段配音整段来听，加一个进度条，我听过了再回头听一听」：
+    // 一张播放卡＝▶/■ ＋ 进度条 ＋ 时间，⛔逐段卡⛔一堆按钮（词在②改，景/动作在④定）。
     if (ui.fullUrl.isNotBlank()) {
+        var posMs by remember(ui.fullUrl) { mutableFloatStateOf(0f) }
+        var durMs by remember(ui.fullUrl) { mutableFloatStateOf((ui.fullSecs * 1000).toFloat().coerceAtLeast(1f)) }
+        var dragging by remember { mutableStateOf(false) }
+        LaunchedEffect(ui.playSeg, dragging) {
+            if (ui.playSeg != -3 || dragging) return@LaunchedEffect
+            while (true) {
+                if (vm.takeDurMs() > 0) durMs = vm.takeDurMs().toFloat()
+                posMs = vm.takePosMs().toFloat()
+                delay(250)
+            }
+        }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = { if (ui.playSeg == -3) vm.stopTake() else vm.playTake(ui.fullUrl, -3) }) {
                 Text(if (ui.playSeg == -3) "■ 停" else "▶ 试听整条", fontSize = 12.sp)
             }
-            if (ui.fullSecs > 0) Text("整条 ${"%.1f".format(ui.fullSecs)}s", fontSize = 11.sp, color = ConcatColors.fgDim)
+            Text("${fmtMmSs(posMs / 1000f)} / ${fmtMmSs(durMs / 1000f)}", fontSize = 11.sp, color = ConcatColors.fgDim)
         }
+        Slider(value = posMs.coerceIn(0f, durMs),
+            onValueChange = { dragging = true; posMs = it },
+            onValueChangeFinished = { dragging = false; vm.seekTake(posMs.toInt()) },
+            valueRange = 0f..durMs,
+            enabled = durMs > 1000f)
     }
-    // 切段结果（只读＋逐段重听）：编辑词只在②，这页只管听
-    for (s in ui.segs) {
-        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-            .border(1.dp, if (s.audio.isNotBlank()) ConcatColors.green.copy(alpha = .5f) else ConcatColors.fgDim.copy(alpha = .25f), RoundedCornerShape(10.dp))
-            .padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("第${s.i}段 · ${"%.0f".format(s.sec)}s", fontSize = 11.sp, color = ConcatColors.fgDim)
-                Spacer(Modifier.weight(1f))
-                if (s.audio.isNotBlank()) Text("✓ ${s.audioName}", fontSize = 11.sp, color = ConcatColors.green)
-                if (s.audioUrl.isNotBlank()) OutlinedButton(
-                    onClick = { if (ui.playSeg == s.i) vm.stopTake() else vm.playTake(s.audioUrl, s.i) },
-                ) { Text(if (ui.playSeg == s.i) "■" else "▶", fontSize = 11.sp) }
-            }
-            Text(s.text, fontSize = 12.sp, maxLines = 3)
-        }
-    }
+    if (voiced) Text("✓ 已配音 ${ui.segs.size} 段（逐句的场景和动作在下一步定）",
+        fontSize = 11.sp, color = ConcatColors.green)
     if (ui.segs.isEmpty()) Text("先把稿子弄进来（回上一步）", fontSize = 12.sp, color = ConcatColors.fgDim)
+}
+
+/** 进度条时间「分:秒」。 */
+private fun fmtMmSs(sec: Float): String {
+    val s = sec.toInt().coerceAtLeast(0)
+    return "%d:%02d".format(s / 60, s % 60)
 }
 
 /**
