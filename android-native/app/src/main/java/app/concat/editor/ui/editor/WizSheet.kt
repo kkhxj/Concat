@@ -4,10 +4,12 @@ package app.concat.editor.ui.editor
 
 import android.app.Application
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.os.Build
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -46,6 +48,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.text.font.FontWeight
@@ -119,10 +124,14 @@ internal data class WizSeg(
     var sceneId: Long = 0L,               // 0＝跟全篇默认景（zx.30 起界面上不再摆「跟全篇」chip，默认就是它）
 )
 
-/** zx.28 动作候选＝平台动作库标准件（/oralwiz/options 回），默认按 role 映射预选。 */
-internal data class WizAction(val slug: String, val name: String, val role: String, val sec: Double)
+/** zx.28 动作候选＝平台动作库标准件（/oralwiz/options 回），默认按 role 映射预选；thumb＝zx.33 缩略图口。 */
+internal data class WizAction(val slug: String, val name: String, val role: String, val sec: Double,
+                              val thumb: String = "")
 
-internal data class WizPic(val id: Long, val name: String)
+internal data class WizPic(val id: Long, val name: String, val thumb: String = "")
+
+/** PickDialog 的一行（zx.33 起带缩略图：人令「我得知道这个景/动作长什么样子」）。 */
+internal data class PickItem(val v: String, val label: String, val sub: String, val thumb: String = "")
 
 internal data class WizUi(
     val signedIn: Boolean = false,
@@ -278,14 +287,14 @@ class WizSheetViewModel(application: Application) : AndroidViewModel(application
                 for (i in 0 until ar.length()) {
                     val o = ar.optJSONObject(i) ?: continue
                     val id = o.optLong("id", 0L)
-                    if (id > 0) ss += WizPic(id, o.optString("name").ifBlank { "#$id" })
+                    if (id > 0) ss += WizPic(id, o.optString("name").ifBlank { "#$id" }, o.optString("thumb"))
                 }
             }
             op?.optJSONArray("actions")?.let { ar ->
                 for (i in 0 until ar.length()) {
                     val o = ar.optJSONObject(i) ?: continue
                     acts += WizAction(o.optString("slug"), o.optString("name").ifBlank { o.optString("slug") },
-                        o.optString("role"), o.optDouble("sec", 0.0))
+                        o.optString("role"), o.optDouble("sec", 0.0), o.optString("thumb"))
                 }
             }
             val rm = LinkedHashMap<String, String>()
@@ -1060,8 +1069,8 @@ private fun StepScene(vm: WizSheetViewModel, ui: WizUi) {
     // 下拉面板：搜索＋筛选（人令「景和动作未来会特别多」）
     sceneFor?.let { who ->
         PickDialog(title = if (who == -1) "选默认背景（每句初始都用它）" else "第 $who 句的背景",
-            items = (if (who != -1) listOf(Triple("0", "跟默认", "")) else emptyList()) +
-                ui.scenes.map { Triple(it.id.toString(), it.name, "") },
+            items = (if (who != -1) listOf(PickItem("0", "跟默认", "")) else emptyList()) +
+                ui.scenes.map { PickItem(it.id.toString(), it.name, "", it.thumb) },
             onDismiss = { sceneFor = null },
         ) { v ->
             val id = v.toLongOrNull() ?: 0L
@@ -1071,7 +1080,8 @@ private fun StepScene(vm: WizSheetViewModel, ui: WizUi) {
     }
     actFor?.let { who ->
         PickDialog(title = "第 $who 句的动作",
-            items = ui.actions.map { Triple(it.slug, it.name, actRoleLabel(it.role) + " · 约 " + "%.1f".format(it.sec) + " 秒 · " + it.role) },
+            items = ui.actions.map { PickItem(it.slug, it.name,
+                actRoleLabel(it.role) + " · 约 " + "%.1f".format(it.sec) + " 秒 · " + it.role, it.thumb) },
             filter = listOf("hook", "point", "beat", "close"),
             onDismiss = { actFor = null },
         ) { v -> vm.setSegSlug(who, v); actFor = null }
@@ -1106,7 +1116,7 @@ private fun PickerButton(label: String, value: String, enabled: Boolean, onClick
 @Composable
 private fun PickDialog(
     title: String,
-    items: List<Triple<String, String, String>>,
+    items: List<PickItem>,
     filter: List<String> = emptyList(),
     onDismiss: () -> Unit,
     onPick: (String) -> Unit,
@@ -1136,13 +1146,16 @@ private fun PickDialog(
             Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 var shown = 0
-                items.forEach { (v, label, sub) ->
+                items.forEach { (v, label, sub, thumb) ->
                     val catOk = f.isEmpty() || sub.endsWith("· " + f)
                     val qOk = q.isBlank() || label.contains(q.trim(), true) || v.contains(q.trim(), true) || sub.contains(q.trim(), true)
                     if (catOk && qOk) {
                         shown++
                         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
-                            .clickable { onPick(v) }.padding(horizontal = 10.dp, vertical = 9.dp)) {
+                            .clickable { onPick(v) }.padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (thumb.isNotBlank()) ThumbBox(thumb)   // zx.33：先看图再挑
                             Column {
                                 Text(label, fontSize = 13.sp)
                                 if (sub.isNotBlank()) Text(sub.substringBeforeLast("· ").ifBlank { sub },
@@ -1155,6 +1168,30 @@ private fun PickDialog(
             }
             OutlinedButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) { Text("关闭") }
         }
+    }
+}
+
+/**
+ * zx.33 缩略图（人令「我得知道这个景长什么样子，动作长什么样子」）：
+ * 走平台口一次下载落盘（同一条 url 重开零重下），图没到先占位框——⛔挡列表⛔冻弹窗。
+ */
+@Composable
+private fun ThumbBox(url: String, w: Int = 56, h: Int = 76) {
+    val ctx = LocalContext.current
+    var bmp by remember(url) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(url) {
+        if (bmp != null || url.isBlank()) return@LaunchedEffect
+        bmp = runCatching {
+            withContext(Dispatchers.IO) {
+                val dst = File(ctx.cacheDir, "wiz-thumb-${url.hashCode().toString(16)}.jpg")
+                if (!dst.isFile() || dst.length() < 512) ZxAuth.download(url, dst)
+                BitmapFactory.decodeFile(dst.absolutePath)?.asImageBitmap()
+            }
+        }.getOrNull()
+    }
+    Box(Modifier.width(w.dp).height(h.dp).clip(RoundedCornerShape(6.dp))
+        .background(ConcatColors.lineStrong), contentAlignment = Alignment.Center) {
+        bmp?.let { Image(it, null, Modifier.matchParentSize(), contentScale = ContentScale.Crop) }
     }
 }
 
