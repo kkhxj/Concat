@@ -439,6 +439,11 @@ class WizSheetViewModel(application: Application) : AndroidViewModel(application
     // ── ③ 声音（每段 AI 配音 / 自己录） ──────────────────────────────────────
     fun setVoice(id: Long) { _ui.update { it.copy(voiceSel = id) } }
 
+    /** 统一 AI 配音（zx.29 人令）：只补还缺声音的段；每段自己轮询自己回填，服务端排队闸（cap=5）兜并发。 */
+    fun dubAll() {
+        _ui.value.segs.filter { it.audio.isBlank() && !it.busy }.forEach { dubSeg(it.i) }
+    }
+
     fun dubSeg(i: Int) {
         val ui = _ui.value
         val seg = ui.segs.firstOrNull { it.i == i } ?: return
@@ -816,7 +821,12 @@ private fun StepVoice(vm: WizSheetViewModel, ui: WizUi) {
             == android.content.pm.PackageManager.PERMISSION_GRANTED
         ) vm.startRecord(i) else { pending = i; askMic.launch(android.Manifest.permission.RECORD_AUDIO) }
     }
-    Text("③ 配音：每段配好能立刻试听，也可自己录", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+    // zx.29 人令：回上一步要一眼看得见（⛔埋滚动区底下）＋统一一把配完（逐句的钮保留，两种都要）
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("③ 配音：每段能立刻试听", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.weight(1f))
+        OutlinedButton(onClick = { vm.step(1) }) { Text("← 回改稿", fontSize = 12.sp) }
+    }
     // zx.28 人令：向导只留沐遥在用的一把（白名单在 app_config.wiz_voice_ids，后面要再加＝改配置⛔出包）＋试听闸
     if (ui.voices.size <= 1) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -830,6 +840,14 @@ private fun StepVoice(vm: WizSheetViewModel, ui: WizUi) {
             FilterChip(selected = ui.voiceSel == v.id, onClick = { vm.setVoice(v.id) },
                 label = { Text(v.name.take(6), fontSize = 11.sp, maxLines = 1) })
         }
+    }
+    // zx.29 人令「单个全部都要有」：统一一把 AI 配完（只配还缺的，⛔覆盖已配好的），逐句的钮照旧在每张卡里
+    val todo = ui.segs.count { it.audio.isBlank() }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Button(onClick = { vm.dubAll() }, enabled = todo > 0 && ui.voiceSel > 0) {
+            Text(if (todo > 0) "⚡ 全部 AI 配音（还差 $todo 段）" else "✓ 每段都有声音了", fontSize = 12.sp)
+        }
+        Text("也可以逐段「自己录」", fontSize = 11.sp, color = ConcatColors.fgDim)
     }
     for (s in ui.segs) {
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
@@ -861,7 +879,6 @@ private fun StepVoice(vm: WizSheetViewModel, ui: WizUi) {
             }
         }
     }
-    OutlinedButton(onClick = { vm.step(1) }) { Text("回改稿") }
 }
 
 /**
@@ -899,7 +916,11 @@ private fun sceneUnits(ui: WizUi): Int {
 
 @Composable
 private fun StepScene(vm: WizSheetViewModel, ui: WizUi) {
-    Text("④ 按句定场景和动作", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("④ 按句定场景和动作", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.weight(1f))
+        OutlinedButton(onClick = { vm.step(2) }) { Text("← 回配音", fontSize = 12.sp) }   // zx.29：回上一步钉在页头
+    }
     Text("一样的背景接着拍＝一段；换背景就分成两段（现在共 ${sceneUnits(ui)} 个表演单元）",
         fontSize = 11.sp, color = ConcatColors.fgDim)
     Text("人物（全片共用）", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
@@ -950,12 +971,15 @@ private fun StepScene(vm: WizSheetViewModel, ui: WizUi) {
                 fontSize = 11.sp, color = ConcatColors.fgMuted)
         }
     }
-    OutlinedButton(onClick = { vm.step(2) }) { Text("回配音") }
 }
 
 @Composable
 private fun StepGo(vm: WizSheetViewModel, ui: WizUi) {
-    Text("⑤ 生成", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("⑤ 生成", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.weight(1f))
+        OutlinedButton(onClick = { vm.step(3) }) { Text("← 回场景", fontSize = 12.sp) }   // zx.29：回上一步钉在页头
+    }
     val total = ui.segs.sumOf { it.sec }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("${ui.segs.size} 段 · 大约 ${"%.0f".format(total)} 秒成片 · ${sceneUnits(ui)} 个表演单元", fontSize = 12.sp)
@@ -967,7 +991,6 @@ private fun StepGo(vm: WizSheetViewModel, ui: WizUi) {
         }
     }
     ui.jobErr?.let { Text(it, color = ConcatColors.danger, fontSize = 12.sp) }
-    OutlinedButton(onClick = { vm.step(3) }) { Text("回场景") }
 }
 
 @Composable
