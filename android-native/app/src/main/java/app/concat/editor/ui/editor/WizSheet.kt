@@ -58,6 +58,7 @@ import java.net.URL
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -473,8 +474,10 @@ class WizSheetViewModel(application: Application) : AndroidViewModel(application
                 if (d.optString("status") != "ready") throw IllegalStateException(d.optString("err").ifBlank { "配音失败" })
                 // 切段引用优先 sha256（audioResolve 第一条认法，⛔和 videos id 撞号的老坑）
                 ref = d.optString("sha256").ifBlank { id.toString() }
-                url = d.optString("url")
-                secs = d.optDouble("dur_seconds", 0.0)
+                // 整条 wav 有 8MB+，试听走服务端现转的 64k mp3（12-26 真机：3Mbps 线 wav 要两分钟）
+                url = d.optString("url").let { if (it.isNotBlank() && !it.contains("?")) "$it?fmt=mp3" else it }
+                // GET /voicejobs/{id} 回的是「seconds」（12-26 真机对账：读 dur_seconds 恒 0）
+                secs = d.optDouble("seconds", d.optDouble("dur_seconds", 0.0))
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 _ui.update { it.copy(fullBusy = false, fullErr = show(e)) }; return@launch
             }
@@ -647,15 +650,30 @@ class WizSheetViewModel(application: Application) : AndroidViewModel(application
 
     // ── 试听（zx.28）：放刚配好的干音，放完/出错自己灭灯——同配音台 Oral 的放法 ──
     private var player: MediaPlayer? = null
+    private var takeJob: Job? = null
 
-    /** tag＝段号（1 起）或 -2（音色试听）。 */
+    /**
+     * tag＝段号（1 起）、-2（音色试听）、-3（整条）。
+     * zx.31 真机根修（12-26 14:46 实录）：整条 8.5MB 在慢线上要下一两分钟，旧版**下载完才亮灯**，
+     * 人以为没反应连点 4 次 ▶＝4 条流并排写同一个 wiz-take--3.m4a.part，互相撕文件 ⇒ 全程无声。
+     * 现在：①按下立刻亮灯（亮着再按＝停＋撤火）②落盘名带 url 散列，⛔两条流写同一个文件
+     * ③同一条 url 下过直接复用缓存⛔重下。
+     */
     fun playTake(url: String, tag: Int) {
         stopTake()
+        takeJob?.cancel()
         if (url.isBlank()) return
-        viewModelScope.launch {
-            val f = runCatching { io { val dst = File(ctx.cacheDir, "wiz-take-$tag.m4a"); ZxAuth.download(url, dst); dst } }.getOrNull()
-            if (f == null) { _ui.update { it.copy(playSeg = -1) }; return@launch }
-            _ui.update { it.copy(playSeg = tag) }
+        val job = Job()
+        takeJob = job
+        _ui.update { it.copy(playSeg = tag) }      // 先亮灯＝「在取音」，⛔让人对着一动不动的 ▶ 连点
+        viewModelScope.launch(job) {
+            val f = runCatching { io {
+                val dst = File(ctx.cacheDir, "wiz-take-$tag-${url.hashCode().toString(16)}.m4a")
+                // ZxAuth.download 先写 .part 再改名：dst 存在即完整，同一条音再点就是零下载
+                if (!dst.isFile() || dst.length() < 1024) ZxAuth.download(url, dst)
+                dst
+            } }.getOrNull()
+            if (!job.isActive || f == null) { _ui.update { it.copy(playSeg = -1) }; return@launch }
             runCatching {
                 MediaPlayer().apply {
                     setAudioAttributes(AudioAttributes.Builder()
@@ -671,6 +689,8 @@ class WizSheetViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun stopTake() {
+        takeJob?.cancel()
+        takeJob = null
         player?.let { runCatching { if (it.isPlaying) it.stop(); it.release() } }
         player = null
         _ui.update { it.copy(playSeg = -1) }
