@@ -209,6 +209,8 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
     }
     var shownPanel by remember { mutableStateOf(panel) }
     if (panel != null) shownPanel = panel
+    // 12-26 人令：加素材入口先选路（0=链接 1=手机视频 2=手写稿），进向导直达该模式的清爽界面。
+    var wizMode by remember { mutableStateOf(0) }
     var catalogueShelf by remember { mutableStateOf<Shelf?>(null) }
     var catalogueAdjust by remember { mutableStateOf(false) }
     var exporting by remember { mutableStateOf(false) }
@@ -463,9 +465,9 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                                     onLocal = { panel = null; addMedia() },
                                     onLink = { panel = Panel.Grab },
                                     onClose = close,
-                                    // 口播类型的项目（12-26 新建时盖章）：加素材头一个选择就是向导。
-                                    onWiz = if (WizProject.kind(application, path) == "oral") {
-                                        { panel = Panel.Wiz }
+                                    // 口播类型的项目（12-26 新建时盖章）：加素材＝三选一先选路，选完进向导。
+                                    onWizMode = if (WizProject.kind(application, path) == "oral") {
+                                        { m -> wizMode = m; panel = Panel.Wiz }
                                     } else {
                                         null
                                     },
@@ -476,14 +478,15 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                                 Panel.Detext -> selected?.let { clip -> view?.let { v -> DetextSheet(swapScene, model, v, clip, ui.swaps[clip.id], onDismiss = close) } }
                                 Panel.Oral -> selected?.let { clip -> view?.let { v -> OralSheet(oralSheet, model, v, clip, ui.swaps[clip.id]?.takeIf { it.request.mode == "oral" }, onDismiss = close) } }
                                 // 项目级向导：不挑素材、不选片段，进来就是六步（12-26 人令）。
-                                Panel.Wiz -> WizSheet(wizSheet, model, path, onDismiss = close)
+                                Panel.Wiz -> WizSheet(wizSheet, model, path, startMode = wizMode, onDismiss = close)
                                 null -> Unit
                             }
                         }
                     }
                 }
 
-                if (!imeVisible) {
+                // 12-26 人令：向导抽屉出来就只展示抽屉，底部那一排按钮同屏太挤（⛔两排都要）。
+                if (!imeVisible && panel != Panel.Wiz) {
                     val tools = toolsFor(
                         selected = selected,
                         mainTrackId = mainTrackId,

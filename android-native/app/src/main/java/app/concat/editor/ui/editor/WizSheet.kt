@@ -117,6 +117,7 @@ internal data class WizUi(
     val srcText: String = "",
     val srcErr: String? = null,
     val link: String = "",
+    val srcMode: Int = 0,                     // 12-26 人令：来源在加素材入口就选死（0=链接 1=手机视频 2=手写稿）
     val manual: Boolean = false,
     val manualText: String = "",              // 手动稿：文本存 VM，⛔存 composable 局部（底部钉住的按钮读不到）
     val draftBusy: Boolean = false,
@@ -255,6 +256,15 @@ class WizSheetViewModel(application: Application) : AndroidViewModel(application
     fun step(n: Int) { _ui.update { it.copy(step = n) } }
     fun setLink(t: String) { _ui.update { it.copy(link = t) } }
     fun setManualText(t: String) { _ui.update { it.copy(manualText = t) } }
+
+    /** 入口选好的路（12-26 人令三选一前置）：只在还停在稿子阶段时踩；单子跑着 ⛔别打断进度。 */
+    fun applyStart(m: Int) { _ui.update { if (it.step <= 1) setModeIn(it, m) else it } }
+
+    /** 向导内换来源（顶上小 chip）：随时可换（busy 时 chip 自己禁用）。 */
+    fun setMode(m: Int) { _ui.update { setModeIn(it, m) } }
+
+    private fun setModeIn(g: WizUi, m: Int): WizUi =
+        g.copy(srcMode = m, manual = m == 2, step = if (m == 2) 1 else 0, srcErr = null)
 
     // ── ① 稿子来源三选一 ─────────────────────────────────────────────────────
     /** 手机选的视频 → 传平台 → 识别成文字（服务端 /oralwiz/asr：私有桶中转→即删）。 */
@@ -520,9 +530,10 @@ private val STEPS = listOf("稿子", "改写", "声音", "场景", "生成", "�
  * 内容再长也滚不掉按钮，主按钮永远一眼可见。
  */
 @Composable
-fun WizSheet(vm: WizSheetViewModel, editor: EditorViewModel, projectPath: String, onDismiss: () -> Unit) {
+fun WizSheet(vm: WizSheetViewModel, editor: EditorViewModel, projectPath: String, startMode: Int = 0, onDismiss: () -> Unit) {
     val ui by vm.ui.collectAsState()
     LaunchedEffect(Unit) { vm.load() }
+    LaunchedEffect(startMode) { vm.applyStart(startMode) }
     val context = LocalContext.current
 
     // 选视频器装在最顶层：第①步的卡片点它，以后底部按钮也点它。
@@ -580,36 +591,48 @@ fun WizSheet(vm: WizSheetViewModel, editor: EditorViewModel, projectPath: String
             Spacer(Modifier.height(6.dp))
         }
 
-        WizFoot(vm, ui, editor, projectPath, Modifier.fillMaxWidth().padding(horizontal = 14.dp).padding(top = 6.dp, bottom = 16.dp))
+        WizFoot(vm, ui, editor, projectPath, pickVideo, Modifier.fillMaxWidth().padding(horizontal = 14.dp).padding(top = 6.dp, bottom = 16.dp))
     }
 }
 
-/** 来源三选一。链接放第一个（最顺手）；「下一步」不在这里——在底部钉着。 */
+/**
+ * 稿子来源：路在**加素材入口**就选好了（12-26 人令），这里只渲染选中的那一条——
+ * 顶上留一行小 chip 当换路出口（⛔再摆三张大卡，界面要清爽）。主按钮在底部钉着。
+ */
 @Composable
 private fun StepSource(vm: WizSheetViewModel, ui: WizUi, pickVideo: () -> Unit) {
-    if (ui.step == 1) {
-        Text("手写：把你想说的写下来（意思对就行，后面帮你改成口播稿）。", fontSize = 12.sp, color = ConcatColors.fgMuted)
-        OutlinedTextField(value = ui.manualText, onValueChange = { vm.setManualText(it) },
-            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), minLines = 6, maxLines = 14,
-            placeholder = { Text("例：我们店做装修的，想拍短视频获客……", fontSize = 12.sp) })
-        OutlinedButton(onClick = { vm.step(0) }, enabled = !ui.srcBusy) { Text("换个来源") }
-        ui.srcErr?.let { Text(it, color = ConcatColors.danger, fontSize = 12.sp) }
-        return
+    val mode = if (ui.step == 1) 2 else ui.srcMode
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf(0 to "链接下载", 1 to "手机视频", 2 to "手写稿子").forEach { (m, label) ->
+            FilterChip(selected = mode == m, enabled = !ui.srcBusy, onClick = { vm.setMode(m) },
+                label = { Text(label, fontSize = 11.sp) })
+        }
     }
-    Text("① 稿子从哪来？三选一", fontSize = 14.sp, fontWeight = FontWeight.Bold)
-    Column(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-            .border(1.dp, ConcatColors.accent.copy(alpha = .45f), RoundedCornerShape(10.dp)).padding(12.dp),
-    ) {
-        Text("贴一个链接下载", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-        Text("抖音/B站/小红书都行——整段「复制打开抖音…」口令直接粘，不用剪链接", fontSize = 11.sp, color = ConcatColors.fgMuted)
-        OutlinedTextField(
-            value = ui.link, onValueChange = { t -> vm.setLink(t) },
-            modifier = Modifier.fillMaxWidth().padding(top = 6.dp), singleLine = true,
-            placeholder = { Text("https://…", fontSize = 12.sp) })
+    when (mode) {
+        2 -> {
+            Text("手写：把你想说的写下来（意思对就行，后面帮你改成口播稿）。", fontSize = 12.sp, color = ConcatColors.fgMuted)
+            OutlinedTextField(value = ui.manualText, onValueChange = { vm.setManualText(it) },
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), minLines = 6, maxLines = 14,
+                placeholder = { Text("例：我们店做装修的，想拍短视频获客……", fontSize = 12.sp) })
+        }
+        1 -> {
+            Text("从手机挑一个拍好的视频，我把它里面的话听写成稿。", fontSize = 12.sp, color = ConcatColors.fgMuted)
+            SourceCard("从手机相册选视频", "选完自动上传＋听写（几十秒），出来就是稿子", enabled = !ui.srcBusy, onClick = pickVideo)
+        }
+        else -> {
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                    .border(1.dp, ConcatColors.accent.copy(alpha = .45f), RoundedCornerShape(10.dp)).padding(12.dp),
+            ) {
+                Text("贴一个链接下载", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                Text("抖音/B站/小红书都行——整段「复制打开抖音…」口令直接粘，不用剪链接", fontSize = 11.sp, color = ConcatColors.fgMuted)
+                OutlinedTextField(
+                    value = ui.link, onValueChange = { t -> vm.setLink(t) },
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp), singleLine = true,
+                    placeholder = { Text("https://…", fontSize = 12.sp) })
+            }
+        }
     }
-    SourceCard("从手机选一个视频", "选完自动听写里面的话，变成稿子", enabled = !ui.srcBusy, onClick = pickVideo)
-    SourceCard("手动填写口播稿", "不参考任何片子，自己写", enabled = !ui.srcBusy, onClick = { vm.step(1) })
     if (ui.srcBusy) JobProgress(ui.srcStage.ifBlank { "处理中" }, 0f)
     ui.srcErr?.let { Text(it, color = ConcatColors.danger, fontSize = 12.sp) }
 }
@@ -760,11 +783,14 @@ private fun StepWait(vm: WizSheetViewModel, ui: WizUi) {
 
 /** 每步的主操作钉死在抽屉底部——内容再长也滚不掉（12-26 人反馈的根修）。 */
 @Composable
-private fun WizFoot(vm: WizSheetViewModel, ui: WizUi, editor: EditorViewModel, projectPath: String, modifier: Modifier) {
+private fun WizFoot(vm: WizSheetViewModel, ui: WizUi, editor: EditorViewModel, projectPath: String,
+                    pickVideo: () -> Unit, modifier: Modifier) {
     val primary = modifier
     val wide = Modifier.fillMaxWidth()
     when (ui.step) {
-        0 -> Button(onClick = { vm.fromLink() }, enabled = !ui.srcBusy && ui.link.isNotBlank(), modifier = primary.then(wide)) {
+        0 -> if (ui.srcMode == 1) Button(onClick = { pickVideo() }, enabled = !ui.srcBusy, modifier = primary.then(wide)) {
+            Text(if (ui.srcBusy) "听写中…（可关向导，回来接着看）" else "① 从手机相册选视频")
+        } else Button(onClick = { vm.fromLink() }, enabled = !ui.srcBusy && ui.link.isNotBlank(), modifier = primary.then(wide)) {
             Text(if (ui.srcBusy) "听写中…（可关向导，回来接着看）" else "⬇ 下载这个链接，听写成稿")
         }
         1 -> Button(onClick = { vm.fromManual(ui.manualText) }, enabled = !ui.srcBusy && ui.manualText.isNotBlank(), modifier = primary.then(wide)) {

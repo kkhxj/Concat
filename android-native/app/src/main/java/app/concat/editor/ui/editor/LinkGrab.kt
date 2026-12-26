@@ -30,6 +30,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -379,15 +380,26 @@ class ZxGrabViewModel(application: Application) : AndroidViewModel(application) 
 
 /** Which way the 媒体 tool goes: the phone's own files, or a link the platform fetches. */
 @Composable
-fun MediaChoiceSheet(onLocal: () -> Unit, onLink: () -> Unit, onClose: () -> Unit, onWiz: (() -> Unit)? = null) {
+fun MediaChoiceSheet(
+    onLocal: () -> Unit,
+    onLink: () -> Unit,
+    onClose: () -> Unit,
+    // 12-26 人令：口播项目在**这个入口**就分成三条路（0=链接 1=手机视频 2=手写稿），
+    // 选完进向导直接是该模式的界面——⛔统一「一键生成」进去再二级选。
+    onWizMode: ((Int) -> Unit)? = null,
+) {
     ToolPanel(stringResource(R.string.grab_choose), onClose = onClose, scroll = false) {
-        // 口播项目（12-26 人令六步向导）：加素材第一选择就是向导，一键出成片；本地/链接照旧留着能用。
-        if (onWiz != null) {
-            Button(onClick = onWiz, modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)) { Text("数字人口播：一键生成") }
+        if (onWizMode != null) {
+            Text("数字人口播：先选稿子从哪来", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+            Button(onClick = { onWizMode(0) }, modifier = Modifier.fillMaxWidth()) { Text("贴抖音链接 · 下载并听写成稿") }
+            Button(onClick = { onWizMode(1) }, modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) { Text("从手机相册选视频 · 自动听写") }
+            OutlinedButton(onClick = { onWizMode(2) }, modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) { Text("自己写口播稿") }
+            Text("选一条路，进去就是干净的一屏；配音、场景、生成后面一步步来。", color = Palette.muted, fontSize = 11.sp)
+        } else {
+            Button(onClick = onLocal, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.grab_fromPhone)) }
+            OutlinedButton(onClick = onLink, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.grab_fromLink)) }
+            Text(stringResource(R.string.grab_chooseHint), color = Palette.muted, fontSize = 11.sp)
         }
-        Button(onClick = onLocal, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.grab_fromPhone)) }
-        OutlinedButton(onClick = onLink, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.grab_fromLink)) }
-        Text(stringResource(R.string.grab_chooseHint), color = Palette.muted, fontSize = 11.sp)
     }
 }
 
