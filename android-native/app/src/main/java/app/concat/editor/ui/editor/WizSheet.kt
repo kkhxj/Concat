@@ -40,8 +40,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -109,7 +111,7 @@ internal data class WizSeg(
     var audioUrl: String = "",             // zx.28 配音回干音的 url（试听就放它；录音行没有留空）
     var busy: Boolean = false,
     var err: String? = null,
-    var sceneId: Long = 0L,               // zx.28 按句定场景：0＝跟全篇背景
+    var sceneId: Long = 0L,               // 0＝跟全篇默认景（zx.30 起界面上不再摆「跟全篇」chip，默认就是它）
 )
 
 /** zx.28 动作候选＝平台动作库标准件（/oralwiz/options 回），默认按 role 映射预选。 */
@@ -145,7 +147,12 @@ internal data class WizUi(
     val charId: Long = 0,
     val sceneId: Long = 0,
     val res: String = "480",
-    val recSeg: Int = -1,                    // 正在录的段（-1＝没在录）
+    // zx.30 人令「一口气配⛔逐条拼」：整条音轨的状态（录音/配完整篇都汇到 /oralwiz/splits 切段）
+    val recSeg: Int = -1,                    // -1＝没在录；-9＝正在录整篇（zx.30 起⛔逐段录）
+    val fullBusy: Boolean = false,
+    val fullErr: String? = null,
+    val fullUrl: String = "",                // 整条干音的试听 url（AI 配音才有；自录的录时就听过了）
+    val fullSecs: Double = 0.0,
     val jobId: Long = 0,
     val jobStatus: String = "",
     val jobStep: String = "",
@@ -386,7 +393,9 @@ class WizSheetViewModel(application: Application) : AndroidViewModel(application
             when {
                 sc.isBlank() -> g.copy(jobErr = "先把稿子写进来（10 字以上）")
                 g.segs.isNotEmpty() && g.segBase == sc -> g.copy(step = 2, jobErr = null)
-                else -> g.copy(segs = splitSegs(sc, g.roleMap), segBase = sc, step = 2, jobErr = null)
+                // 重分段＝旧整条声音作废（zx.30：整篇一条，改字必重配）
+                else -> g.copy(segs = splitSegs(sc, g.roleMap), segBase = sc, step = 2, jobErr = null,
+                    fullUrl = "", fullSecs = 0.0, fullErr = null)
             }
         }
     }
@@ -398,7 +407,8 @@ class WizSheetViewModel(application: Application) : AndroidViewModel(application
         _ui.update { it.copy(draftBusy = true, draftErr = null) }
         viewModelScope.launch {
             try {
-                val d = io { post("/oralwiz/rewrite", JSONObject().put("text", text).put("maxChars", 150)) }
+                // zx.30：⛔再传 maxChars——篇幅带在服务端提示词里算（原文±30%，顶 5 分钟），传了也被忽略
+                val d = io { post("/oralwiz/rewrite", JSONObject().put("text", text)) }
                 if (!d.optBoolean("ok")) throw IllegalStateException(d.optString("err").ifBlank { "改写没通，再试一次" })
                 val segs = ArrayList<WizSeg>()
                 val arr = d.optJSONArray("segments")
@@ -416,19 +426,15 @@ class WizSheetViewModel(application: Application) : AndroidViewModel(application
                 // 改好的定稿**回填大框**：还想动就接着改，点「下一步：配音」按框里的现文重新分段
                 val fin = d.optString("draft")
                 _ui.update { it.copy(draftBusy = false, draft = fin, script = fin.ifBlank { it.script },
-                    segs = segs, segBase = fin, rewritten = true, kept = kept, cut = cut, step = 1) }
+                    segs = segs, segBase = fin, rewritten = true, kept = kept, cut = cut, step = 1,
+                    fullUrl = "", fullSecs = 0.0, fullErr = null) }
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 _ui.update { it.copy(draftBusy = false, draftErr = show(e)) }
             }
         }
     }
 
-    fun editSeg(i: Int, text: String) {
-        _ui.update { ui ->
-            ui.copy(segs = ui.segs.map { if (it.i == i) it.copy(text = text, sec = (text.trim().length / 4.5).coerceIn(4.5, 9.5)) else it })
-        }
-    }
-
+    // zx.30：⛔逐段改词（③页只读）——改词回②大框，「下一步：配音」会按新稿重分段并作废旧声音
     fun backToSource() { _ui.update { it.copy(step = 0) } }
 
     private fun strList(a: JSONArray?): List<String> {
@@ -439,47 +445,80 @@ class WizSheetViewModel(application: Application) : AndroidViewModel(application
     // ── ③ 声音（每段 AI 配音 / 自己录） ──────────────────────────────────────
     fun setVoice(id: Long) { _ui.update { it.copy(voiceSel = id) } }
 
-    /** 统一 AI 配音（zx.29 人令）：只补还缺声音的段；每段自己轮询自己回填，服务端排队闸（cap=5）兜并发。 */
-    fun dubAll() {
-        _ui.value.segs.filter { it.audio.isBlank() && !it.busy }.forEach { dubSeg(it.i) }
-    }
-
-    fun dubSeg(i: Int) {
+    /**
+     * zx.30 人令「配音一口气配完」：整篇文字一次进 /voicejobs（音调、停顿让模型一次统筹，
+     * ⛔逐句各配再拼＝接缝生硬），出片后拿 sha 走 /oralwiz/splits 按句切段回填。
+     */
+    fun dubFull() {
         val ui = _ui.value
-        val seg = ui.segs.firstOrNull { it.i == i } ?: return
-        if (ui.voiceSel <= 0 || seg.busy) return
-        _ui.update { it.copy(segs = it.segs.map { s -> if (s.i == i) s.copy(busy = true, err = null) else s }) }
+        if (ui.voiceSel <= 0 || ui.fullBusy || ui.segs.isEmpty()) return
+        val whole = ui.segs.joinToString("") { it.text }
+        _ui.update { it.copy(fullBusy = true, fullErr = null) }
         viewModelScope.launch {
+            var ref = ""
+            var url = ""
+            var secs = 0.0
             try {
-                val made = io { post("/voicejobs", JSONObject().put("voiceId", ui.voiceSel).put("text", seg.text)) }
+                val made = io { post("/voicejobs", JSONObject().put("voiceId", ui.voiceSel).put("text", whole)) }
                 val id = made.optLong("id", 0L)
                 if (id <= 0) throw IllegalStateException(made.optString("err").ifBlank { "配音没排上" })
                 var d = made
                 var waited = 0
-                while (d.optString("status") != "ready" && d.optString("status") != "failed" && waited < 120) {
+                // 整篇一次念的耗时是逐句的量级（服务端 ark 等待闸 wiz_ark_wait_sec=420），App 跟着放宽
+                while (d.optString("status") != "ready" && d.optString("status") != "failed" && waited < 440) {
                     delay(1000)
                     waited++
                     d = runCatching { io { get("/voicejobs/$id") } }.getOrNull() ?: continue
                 }
                 if (d.optString("status") != "ready") throw IllegalStateException(d.optString("err").ifBlank { "配音失败" })
-                // audio 引用优先用 sha256（audioResolve 第一条认法＝voice_jobs by sha，⛔和 videos id 撞号）；
-                // 回包没给 sha 才退化成 id（同口播二创链的既有口径）。
-                val ref = d.optString("sha256").ifBlank { id.toString() }
-                _ui.update { st -> st.copy(segs = st.segs.map { s ->
-                    if (s.i == i) s.copy(busy = false, audio = ref, audioUrl = d.optString("url"),
-                        audioName = "配音 #" + id) else s }) }
-                // zx.28 口播前提「先试听才许开枪」：配完自动放这段干音，人耳朵过了才算数
-                d.optString("url").takeIf { it.isNotBlank() }?.let { playTake(it, i) }
+                // 切段引用优先 sha256（audioResolve 第一条认法，⛔和 videos id 撞号的老坑）
+                ref = d.optString("sha256").ifBlank { id.toString() }
+                url = d.optString("url")
+                secs = d.optDouble("dur_seconds", 0.0)
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
-                _ui.update { st -> st.copy(segs = st.segs.map { s -> if (s.i == i) s.copy(busy = false, err = show(e)) else s }) }
+                _ui.update { it.copy(fullBusy = false, fullErr = show(e)) }; return@launch
+            }
+            applySplits(ref, url, secs, "AI 配音")
+        }
+    }
+
+    /** 整条音轨 → /oralwiz/splits（服务端 ASR 字级对位切段，几十秒级）→ 每段回填 audio/url/真实秒数。 */
+    private fun applySplits(ref: String, wholeUrl: String, wholeSecs: Double, name: String) {
+        viewModelScope.launch {
+            try {
+                val arr = JSONArray()
+                _ui.value.segs.forEach { arr.put(JSONObject().put("i", it.i).put("text", it.text)) }
+                val d = io { post("/oralwiz/splits", JSONObject().put("audio", ref)
+                    .put("voiceId", _ui.value.voiceSel).put("segs", arr)) }
+                if (!d.optBoolean("ok")) throw IllegalStateException(d.optString("err").ifBlank { "切段没通" })
+                val byI = HashMap<Int, JSONObject>()
+                d.optJSONArray("segs")?.let { a ->
+                    for (k in 0 until a.length()) a.optJSONObject(k)?.let { byI[it.optInt("i")] = it }
+                }
+                _ui.update { g -> g.copy(
+                    fullBusy = false, fullErr = null, fullUrl = wholeUrl,
+                    fullSecs = if (wholeSecs > 0) wholeSecs else g.segs.sumOf { byI[it.i]?.optDouble("secs", 0.0) ?: 0.0 },
+                    segs = g.segs.map { s ->
+                        val o = byI[s.i]
+                        if (o == null) s else {
+                            val sec = o.optDouble("secs", 0.0)
+                            s.copy(audio = o.optString("audio"), audioUrl = o.optString("url"),
+                                audioName = name, sec = if (sec > 0) sec else s.sec, err = null)
+                        }
+                    }) }
+                // 口播前提「先试听才许开枪」：整条出片自动放一遍干音（自录的整条 url 服务端没有，跳过）
+                if (wholeUrl.isNotBlank()) playTake(wholeUrl, -3)
+            } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                _ui.update { it.copy(fullBusy = false, fullErr = show(e)) }
             }
         }
     }
 
-    fun startRecord(i: Int) {
-        if (recorder != null || _ui.value.segs.none { it.i == i }) return
+    /** 录整篇（zx.30 起⛔逐段录）：一个 take 录完 → 上传 → 同一条切段路。recSeg 用 -9 当哨兵。 */
+    fun startFullRec() {
+        if (recorder != null || _ui.value.segs.isEmpty()) return
         try {
-            val file = File(ctx.cacheDir, "wiz-rec-$i.m4a")
+            val file = File(ctx.cacheDir, "wiz-rec-full.m4a")
             val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(ctx) else @Suppress("DEPRECATION") MediaRecorder()
             r.setAudioSource(MediaRecorder.AudioSource.MIC)
             r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
@@ -490,37 +529,37 @@ class WizSheetViewModel(application: Application) : AndroidViewModel(application
             r.prepare()
             r.start()
             recorder = r
-            _ui.update { it.copy(recSeg = i) }
+            _ui.update { it.copy(recSeg = -9, fullBusy = true, fullErr = null) }
         } catch (_: Exception) {
-            _ui.update { st -> st.copy(segs = st.segs.map { s -> if (s.i == i) s.copy(err = "录音没起来（麦克风权限？）") else s }) }
+            _ui.update { it.copy(fullErr = "录音没起来（麦克风权限？）") }
         }
     }
 
-    fun stopRecord() {
-        val i = _ui.value.recSeg
+    fun stopFullRec() {
+        if (_ui.value.recSeg != -9) return
         val r = recorder ?: return
         recorder = null
         _ui.update { it.copy(recSeg = -1) }
         try { r.stop() } catch (_: Exception) { }
         r.release()
-        if (i < 0) return
-        val file = File(ctx.cacheDir, "wiz-rec-$i.m4a")
+        val file = File(ctx.cacheDir, "wiz-rec-full.m4a")
         if (!file.isFile() || file.length() < 4096) {
-            _ui.update { st -> st.copy(segs = st.segs.map { s -> if (s.i == i) s.copy(err = "这段太短，重录一次") else s }) }
+            _ui.update { it.copy(fullBusy = false, fullErr = "录得太空了，重录一遍整篇") }
             return
         }
-        _ui.update { st -> st.copy(segs = st.segs.map { s -> if (s.i == i) s.copy(busy = true, err = null) else s }) }
+        _ui.update { it.copy(fullBusy = true, fullErr = null) }
         viewModelScope.launch {
+            var vid = 0L
             try {
                 val up = io { ZxAuth.uploadVideo(file) }
-                val vid = up.optJSONObject("video")?.optLong("id", 0) ?: 0L
+                vid = up.optJSONObject("video")?.optLong("id", 0) ?: 0L
                 if (vid <= 0) throw IllegalStateException(up.optString("err").ifBlank { "录音没传上去" })
-                _ui.update { st -> st.copy(segs = st.segs.map { s ->
-                    if (s.i == i) s.copy(busy = false, audio = vid.toString(), audioName = "自录 #" + vid) else s }) }
-                file.delete()
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
-                _ui.update { st -> st.copy(segs = st.segs.map { s -> if (s.i == i) s.copy(busy = false, err = show(e)) else s }) }
+                _ui.update { it.copy(fullBusy = false, fullErr = show(e)) }; return@launch
             }
+            file.delete()
+            // 自录走素材认法（audioResolve 第二条＝videos id）；整条试听没有现成 url（录的时候听过），切完段给段 url
+            applySplits(vid.toString(), "", 0.0, "自录")
         }
     }
 
@@ -529,7 +568,10 @@ class WizSheetViewModel(application: Application) : AndroidViewModel(application
     fun setScene(id: Long) { _ui.update { it.copy(sceneId = id) } }
     fun setRes(r: String) { _ui.update { it.copy(res = r) } }
 
-    /** 某句单独换背景（0＝跟全篇）。改全篇时不冲掉已单独点过的句。 */
+    /** 换默认背景＝只动全篇那把尺（sceneId=0 的句自动跟）；单句点过名的⛔被冲掉（zx.30 人令默认口径）。 */
+    fun setDefaultScene(id: Long) { _ui.update { it.copy(sceneId = id) } }
+
+    /** 某句单独换背景（0＝回到跟默认）。 */
     fun setSegScene(i: Int, id: Long) {
         _ui.update { g -> g.copy(segs = g.segs.map { s -> if (s.i == i) s.copy(sceneId = id) else s }) }
     }
@@ -804,29 +846,31 @@ private fun StepText(vm: WizSheetViewModel, ui: WizUi) {
     }
     if (ui.segs.isNotEmpty() && ui.script.trim() != ui.segBase)
         Text("稿子改过了：下一步会按新稿重新分段。", fontSize = 11.sp, color = ConcatColors.warn)
-    OutlinedButton(onClick = { vm.backToSource() }) { Text("换个来源") }
+    // zx.30：「换个来源」不再单摆——底部按钮条左档就是「回来源」，按钮别到处乱摆
 }
 
+/**
+ * ③ 配音（zx.30 人令「一口气配⛔逐条拼」）：整篇一次进一把嗓子，出片后服务端按句切段回填。
+ * 词要改回②的框改——改字＝声音作废，回②改完再配（⛔这页再摆逐段重配钮）。
+ */
 @Composable
 private fun StepVoice(vm: WizSheetViewModel, ui: WizUi) {
     val context = LocalContext.current
     // 录音走和配音台（Voiceover）同一套闸：先要麦克风，不给就明说。
-    var pending by remember { mutableStateOf(-1) }
+    var pending by remember { mutableStateOf(false) }
     val askMic = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
-    ) { granted -> if (granted && pending >= 0) vm.startRecord(pending); pending = -1 }
-    fun rec(i: Int) {
-        if (ui.recSeg == i) { vm.stopRecord(); return }
+    ) { granted -> if (granted) vm.startFullRec(); pending = false }
+    fun rec() {
+        if (ui.recSeg == -9) { vm.stopFullRec(); return }
+        if (ui.fullBusy) return
         if (androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO)
             == android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) vm.startRecord(i) else { pending = i; askMic.launch(android.Manifest.permission.RECORD_AUDIO) }
+        ) vm.startFullRec() else { pending = true; askMic.launch(android.Manifest.permission.RECORD_AUDIO) }
     }
-    // zx.29 人令：回上一步要一眼看得见（⛔埋滚动区底下）＋统一一把配完（逐句的钮保留，两种都要）
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text("③ 配音：每段能立刻试听", fontSize = 14.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.weight(1f))
-        OutlinedButton(onClick = { vm.step(1) }) { Text("← 回改稿", fontSize = 12.sp) }
-    }
+    Text("③ 配音：整篇一口气出一条", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+    Text("AI 一次念完（音调、停顿整体统筹），出来再按句切段；要改词就回上一步改稿，改完声音要重配。",
+        fontSize = 11.sp, color = ConcatColors.fgMuted)
     // zx.28 人令：向导只留沐遥在用的一把（白名单在 app_config.wiz_voice_ids，后面要再加＝改配置⛔出包）＋试听闸
     if (ui.voices.size <= 1) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -841,44 +885,44 @@ private fun StepVoice(vm: WizSheetViewModel, ui: WizUi) {
                 label = { Text(v.name.take(6), fontSize = 11.sp, maxLines = 1) })
         }
     }
-    // zx.29 人令「单个全部都要有」：统一一把 AI 配完（只配还缺的，⛔覆盖已配好的），逐句的钮照旧在每张卡里
-    val todo = ui.segs.count { it.audio.isBlank() }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Button(onClick = { vm.dubAll() }, enabled = todo > 0 && ui.voiceSel > 0) {
-            Text(if (todo > 0) "⚡ 全部 AI 配音（还差 $todo 段）" else "✓ 每段都有声音了", fontSize = 12.sp)
+    val wholeChars = ui.segs.sumOf { it.text.trim().length }
+    val voiced = ui.segs.count { it.audio.isNotBlank() } == ui.segs.size && ui.segs.isNotEmpty()
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        Button(onClick = { vm.dubFull() }, enabled = ui.voiceSel > 0 && !ui.fullBusy && ui.segs.isNotEmpty(),
+            modifier = Modifier.weight(1f)) {
+            Text(if (ui.fullBusy && ui.recSeg != -9) "配音切段中…" else "⚡ AI 配整篇（$wholeChars 字）", fontSize = 12.sp)
         }
-        Text("也可以逐段「自己录」", fontSize = 11.sp, color = ConcatColors.fgDim)
+        OutlinedButton(onClick = { rec() }, enabled = !ui.fullBusy || ui.recSeg == -9, modifier = Modifier.weight(1f)) {
+            Text(if (ui.recSeg == -9) "■ 录完（上传切段）" else if (voiced) "🎙 重录整篇" else "🎙 录整篇", fontSize = 12.sp)
+        }
     }
+    if (ui.fullBusy) JobProgress(if (ui.recSeg == -9) "录完了，正在上传按句切段…" else "整篇配音＋按句切段（几十秒）…", 0f)
+    ui.fullErr?.let { Text(it, color = ConcatColors.danger, fontSize = 12.sp) }
+    if (ui.fullUrl.isNotBlank()) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { if (ui.playSeg == -3) vm.stopTake() else vm.playTake(ui.fullUrl, -3) }) {
+                Text(if (ui.playSeg == -3) "■ 停" else "▶ 试听整条", fontSize = 12.sp)
+            }
+            if (ui.fullSecs > 0) Text("整条 ${"%.1f".format(ui.fullSecs)}s", fontSize = 11.sp, color = ConcatColors.fgDim)
+        }
+    }
+    // 切段结果（只读＋逐段重听）：编辑词只在②，这页只管听
     for (s in ui.segs) {
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
             .border(1.dp, if (s.audio.isNotBlank()) ConcatColors.green.copy(alpha = .5f) else ConcatColors.fgDim.copy(alpha = .25f), RoundedCornerShape(10.dp))
-            .padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            .padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("第${s.i}段 · ${"%.0f".format(s.sec)}s", fontSize = 11.sp, color = ConcatColors.fgDim)
                 Spacer(Modifier.weight(1f))
                 if (s.audio.isNotBlank()) Text("✓ ${s.audioName}", fontSize = 11.sp, color = ConcatColors.green)
+                if (s.audioUrl.isNotBlank()) OutlinedButton(
+                    onClick = { if (ui.playSeg == s.i) vm.stopTake() else vm.playTake(s.audioUrl, s.i) },
+                ) { Text(if (ui.playSeg == s.i) "■" else "▶", fontSize = 11.sp) }
             }
-            var t by remember(s.i) { mutableStateOf(s.text) }
-            OutlinedTextField(value = t, onValueChange = { t = it; vm.editSeg(s.i, it) },
-                modifier = Modifier.fillMaxWidth(), minLines = 1, maxLines = 4, textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp))
-            if (s.busy) { JobProgress("这段的声音在做…", 0f) }
-            s.err?.let { Text(it, color = ConcatColors.danger, fontSize = 11.sp) }
-            if (!s.busy) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { vm.dubSeg(s.i) }, enabled = ui.voiceSel > 0) {
-                        Text(if (s.audio.isNotBlank()) "重配" else "AI 配音")
-                    }
-                    OutlinedButton(onClick = { rec(s.i) }) {
-                        Text(if (ui.recSeg == s.i) "■ 停（上传）" else if (s.audio.isNotBlank()) "重录" else "自己录")
-                    }
-                    // zx.28 试听：配完自动放过一遍，这里随时可重听（自己录的行没 url，不摆钮）
-                    if (s.audioUrl.isNotBlank()) OutlinedButton(
-                        onClick = { if (ui.playSeg == s.i) vm.stopTake() else vm.playTake(s.audioUrl, s.i) },
-                    ) { Text(if (ui.playSeg == s.i) "■ 停" else "▶ 试听") }
-                }
-            }
+            Text(s.text, fontSize = 12.sp, maxLines = 3)
         }
     }
+    if (ui.segs.isEmpty()) Text("先把稿子弄进来（回上一步）", fontSize = 12.sp, color = ConcatColors.fgDim)
 }
 
 /**
@@ -914,13 +958,15 @@ private fun sceneUnits(ui: WizUi): Int {
     return n
 }
 
+/**
+ * ④ 场景＋动作（zx.30 人令：景和动作以后会特别多，⛔平铺横选——**下拉＋搜索＋筛选**；
+ * ⛔「跟全篇」这个概念——进来默认全篇同一个景，单句想改就点开下拉改）。
+ */
 @Composable
 private fun StepScene(vm: WizSheetViewModel, ui: WizUi) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text("④ 按句定场景和动作", fontSize = 14.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.weight(1f))
-        OutlinedButton(onClick = { vm.step(2) }) { Text("← 回配音", fontSize = 12.sp) }   // zx.29：回上一步钉在页头
-    }
+    var sceneFor by remember { mutableStateOf<Int?>(null) }      // null＝不设全篇默认；-1＝全篇；n≥0＝第 n 句（存 s.i）
+    var actFor by remember { mutableStateOf<Int?>(null) }
+    Text("④ 按句定场景和动作", fontSize = 14.sp, fontWeight = FontWeight.Bold)
     Text("一样的背景接着拍＝一段；换背景就分成两段（现在共 ${sceneUnits(ui)} 个表演单元）",
         fontSize = 11.sp, color = ConcatColors.fgDim)
     Text("人物（全片共用）", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
@@ -931,15 +977,10 @@ private fun StepScene(vm: WizSheetViewModel, ui: WizUi) {
         }
         if (ui.chars.isEmpty()) Text("（清单空着，去平台看一眼）", fontSize = 11.sp, color = ConcatColors.fgDim)
     }
-    Text("全篇背景（没单独改的句都跟它）", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-        ui.scenes.forEach { s ->
-            FilterChip(selected = ui.sceneId == s.id, onClick = { vm.setScene(s.id) },
-                label = { Text(s.name.take(8), fontSize = 11.sp, maxLines = 1) })
-        }
-        if (ui.scenes.isEmpty()) Text("（背景在进货，先只用人物原景）", fontSize = 11.sp, color = ConcatColors.fgDim)
-    }
-    // 逐句卡：这句的台词摘要＋背景（默认跟全篇）＋动作（改写时已按台词预选，只能在库里换）
+    Text("默认背景（每句初始都用它，单句可改）", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+    PickerButton("背景", sceneName(ui, ui.sceneId).ifBlank { "挑一个" },
+        enabled = ui.scenes.isNotEmpty(), onClick = { sceneFor = -1 })
+    if (ui.scenes.isEmpty()) Text("（背景在进货，先只用人物原景）", fontSize = 11.sp, color = ConcatColors.fgDim)
     for (s in ui.segs) {
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
             .border(1.dp, ConcatColors.fgDim.copy(alpha = .25f), RoundedCornerShape(10.dp))
@@ -947,23 +988,11 @@ private fun StepScene(vm: WizSheetViewModel, ui: WizUi) {
             // zx.28 人令「选场景时能看到台词」：整句摆出来（长了才截），⛔一行小字糊弄
             Text("句${s.i} · ${s.text.take(60)}${if (s.text.length > 60) "…" else ""}",
                 fontSize = 12.sp, color = ConcatColors.fg, maxLines = 3)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("景", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = ConcatColors.fgDim)
-                FilterChip(selected = s.sceneId == 0L, onClick = { vm.setSegScene(s.i, 0L) },
-                    label = { Text("跟全篇", fontSize = 11.sp) })
-                ui.scenes.forEach { sc ->
-                    FilterChip(selected = s.sceneId == sc.id, onClick = { vm.setSegScene(s.i, sc.id) },
-                        label = { Text(sc.name.take(8), fontSize = 11.sp, maxLines = 1) })
-                }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("动", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = ConcatColors.fgDim)
-                ui.actions.forEach { ac ->
-                    FilterChip(selected = s.slug == ac.slug || s.slug.startsWith(ac.slug + "-"),
-                        onClick = { vm.setSegSlug(s.i, ac.slug) },
-                        label = { Text(ac.name.take(12), fontSize = 11.sp, maxLines = 1) })
-                }
-                if (ui.actions.isEmpty() && s.slug.isNotBlank()) Text("✓ ${s.slug}", fontSize = 11.sp, color = ConcatColors.green)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                PickerButton("景", sceneName(ui, if (s.sceneId > 0L) s.sceneId else ui.sceneId).ifBlank { "挑一个" },
+                    enabled = ui.scenes.isNotEmpty(), onClick = { sceneFor = s.i }, compact = true)
+                PickerButton("动作", actName(ui, s.slug).ifBlank { "没选" },
+                    enabled = ui.actions.isNotEmpty(), onClick = { actFor = s.i }, compact = true)
             }
             // 人令「看到关联动作的描述」：选中的动作单独报一行全称＋秒数
             val selAct = ui.actions.firstOrNull { s.slug == it.slug || s.slug.startsWith(it.slug + "-") }
@@ -971,19 +1000,114 @@ private fun StepScene(vm: WizSheetViewModel, ui: WizUi) {
                 fontSize = 11.sp, color = ConcatColors.fgMuted)
         }
     }
+    // 下拉面板：搜索＋筛选（人令「景和动作未来会特别多」）
+    sceneFor?.let { who ->
+        PickDialog(title = if (who == -1) "选默认背景（每句初始都用它）" else "第 $who 句的背景",
+            items = (if (who != -1) listOf(Triple("0", "跟默认", "")) else emptyList()) +
+                ui.scenes.map { Triple(it.id.toString(), it.name, "") },
+            onDismiss = { sceneFor = null },
+        ) { v ->
+            val id = v.toLongOrNull() ?: 0L
+            if (who == -1) vm.setDefaultScene(id) else vm.setSegScene(who, id)
+            sceneFor = null
+        }
+    }
+    actFor?.let { who ->
+        PickDialog(title = "第 $who 句的动作",
+            items = ui.actions.map { Triple(it.slug, it.name, actRoleLabel(it.role) + " · 约 " + "%.1f".format(it.sec) + " 秒 · " + it.role) },
+            filter = listOf("hook", "point", "beat", "close"),
+            onDismiss = { actFor = null },
+        ) { v -> vm.setSegSlug(who, v); actFor = null }
+    }
+}
+
+private fun sceneName(ui: WizUi, id: Long): String = ui.scenes.firstOrNull { it.id == id }?.name.orEmpty()
+private fun actName(ui: WizUi, slug: String): String =
+    if (slug.isBlank()) "" else (ui.actions.firstOrNull { slug == it.slug || slug.startsWith(it.slug + "-") }?.name ?: slug)
+private fun actRoleLabel(role: String): String = when (role) {
+    "hook" -> "开场"; "point" -> "讲点"; "beat" -> "排比"; "close" -> "收尾"; else -> role
+}
+
+/** 收起的当前值＋「▾」，点开就是 PickDialog（zx.30 人令：⛔平铺横选）。 */
+@Composable
+private fun PickerButton(label: String, value: String, enabled: Boolean, onClick: () -> Unit, compact: Boolean = false) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = ConcatColors.fgDim)
+        Text("▾ $value", fontSize = if (compact) 12.sp else 13.sp, maxLines = 1,
+            color = if (enabled) ConcatColors.fg else ConcatColors.fgDim,
+            modifier = Modifier.clip(RoundedCornerShape(8.dp))
+                .border(1.dp, ConcatColors.accent.copy(alpha = .45f), RoundedCornerShape(8.dp))
+                .clickable(enabled = enabled) { onClick() }
+                .padding(horizontal = 10.dp, vertical = if (compact) 6.dp else 9.dp))
+    }
+}
+
+/**
+ * 通用「下拉＋搜索＋筛选」选择面板（zx.30 人令）。items＝(值, 标题, 副题)，
+ * filter 非空时顶部摆一排筛选 chip（副题末段带 `· 类别` 供匹配，见动作表拼法）。
+ */
+@Composable
+private fun PickDialog(
+    title: String,
+    items: List<Triple<String, String, String>>,
+    filter: List<String> = emptyList(),
+    onDismiss: () -> Unit,
+    onPick: (String) -> Unit,
+) {
+    var q by remember { mutableStateOf("") }
+    var f by remember { mutableStateOf("") }
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                .background(ConcatColors.panel)
+                .border(1.dp, ConcatColors.lineStrong, RoundedCornerShape(12.dp))
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(title, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            OutlinedTextField(value = q, onValueChange = { q = it }, singleLine = true,
+                placeholder = { Text("搜一下（比如「车」）", fontSize = 12.sp) },
+                modifier = Modifier.fillMaxWidth())
+            if (filter.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    (listOf("") + filter).forEach { k ->
+                        FilterChip(selected = f == k, onClick = { f = k },
+                            label = { Text(if (k.isEmpty()) "全部" else actRoleLabel(k), fontSize = 11.sp) })
+                    }
+                }
+            }
+            Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                var shown = 0
+                items.forEach { (v, label, sub) ->
+                    val catOk = f.isEmpty() || sub.endsWith("· " + f)
+                    val qOk = q.isBlank() || label.contains(q.trim(), true) || v.contains(q.trim(), true) || sub.contains(q.trim(), true)
+                    if (catOk && qOk) {
+                        shown++
+                        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                            .clickable { onPick(v) }.padding(horizontal = 10.dp, vertical = 9.dp)) {
+                            Column {
+                                Text(label, fontSize = 13.sp)
+                                if (sub.isNotBlank()) Text(sub.substringBeforeLast("· ").ifBlank { sub },
+                                    fontSize = 11.sp, color = ConcatColors.fgMuted)
+                            }
+                        }
+                    }
+                }
+                if (shown == 0) Text("没搜到，换个词试试", fontSize = 12.sp, color = ConcatColors.fgDim)
+            }
+            OutlinedButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) { Text("关闭") }
+        }
+    }
 }
 
 @Composable
 private fun StepGo(vm: WizSheetViewModel, ui: WizUi) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text("⑤ 生成", fontSize = 14.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.weight(1f))
-        OutlinedButton(onClick = { vm.step(3) }) { Text("← 回场景", fontSize = 12.sp) }   // zx.29：回上一步钉在页头
-    }
+    Text("⑤ 生成", fontSize = 14.sp, fontWeight = FontWeight.Bold)
     val total = ui.segs.sumOf { it.sec }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("${ui.segs.size} 段 · 大约 ${"%.0f".format(total)} 秒成片 · ${sceneUnits(ui)} 个表演单元", fontSize = 12.sp)
-        Text("动作和背景按你上一屏点的来（没点的跟全篇），同背景的段会接着拍不跳画面，你只管等。", fontSize = 11.sp, color = ConcatColors.fgMuted)
+        Text("动作和背景按你上一屏点的来（没改的句跟默认背景），同背景的段会接着拍不跳画面，你只管等。", fontSize = 11.sp, color = ConcatColors.fgMuted)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("480" to "480P 快点出", "720" to "720P 清楚点").forEach { (v, label) ->
                 FilterChip(selected = ui.res == v, onClick = { vm.setRes(v) }, label = { Text(label, fontSize = 11.sp) })
@@ -1011,7 +1135,8 @@ private fun StepWait(vm: WizSheetViewModel, ui: WizUi) {
     if (ui.done) {
         OutlinedButton(onClick = {
             vm.ui.update { g -> g.copy(done = false, step = 0, jobId = 0, segs = emptyList(), draft = "",
-                srcText = "", link = "", script = "", segBase = "", rewritten = false, kept = emptyList(), cut = emptyList()) }
+                srcText = "", link = "", script = "", segBase = "", rewritten = false, kept = emptyList(), cut = emptyList(),
+                fullBusy = false, fullErr = null, fullUrl = "", fullSecs = 0.0, recSeg = -1) }
         }) { Text("再来一条") }
     }
 }
@@ -1022,6 +1147,8 @@ private fun WizFoot(vm: WizSheetViewModel, ui: WizUi, editor: EditorViewModel, p
                     pickVideo: () -> Unit, modifier: Modifier) {
     val primary = modifier
     val wide = Modifier.fillMaxWidth()
+    // zx.30 人令：上一步⛔钉页头——底部同一排，左边窄档是「回」、右边宽档是主操作（按钮别到处乱摆）
+    val voiced = ui.segs.isNotEmpty() && ui.segs.all { it.audio.isNotBlank() }
     when (ui.step) {
         0 -> when {
             ui.srcMode == 2 -> Button(onClick = { vm.step(1) }, modifier = primary.then(wide)) { Text("去输入口播稿") }
@@ -1034,18 +1161,28 @@ private fun WizFoot(vm: WizSheetViewModel, ui: WizUi, editor: EditorViewModel, p
         }
         // zx.28 人令「识别＋改写精简成一屏」：②页两条腿并列——AI 改写可选，直接下一步配音也行
         1 -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = primary.then(wide)) {
+            OutlinedButton(onClick = { vm.backToSource() }, modifier = Modifier.weight(1f)) { Text("回来源", fontSize = 12.sp) }
             OutlinedButton(onClick = { vm.doRewrite() }, enabled = !ui.draftBusy && ui.script.isNotBlank(), modifier = Modifier.weight(1f)) {
-                Text(if (ui.draftBusy) "改写中（几十秒）…" else "✍ AI 改写")
+                Text(if (ui.draftBusy) "改写中…" else "✍ AI 改写", fontSize = 12.sp)
             }
-            Button(onClick = { vm.toVoice() }, enabled = !ui.draftBusy && ui.script.isNotBlank(), modifier = Modifier.weight(1.25f)) {
-                Text("下一步：配音")
+            Button(onClick = { vm.toVoice() }, enabled = !ui.draftBusy && ui.script.isNotBlank(), modifier = Modifier.weight(1.3f)) {
+                Text("下一步：配音", fontSize = 12.sp)
             }
         }
-        2 -> Button(onClick = { vm.step(3) }, enabled = ui.segs.isNotEmpty() && ui.segs.all { it.audio.isNotBlank() }, modifier = primary.then(wide)) {
-            Text("下一步：按句选场景（${ui.segs.count { it.audio.isNotBlank() }}/${ui.segs.size} 段有声音）")
+        2 -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = primary.then(wide)) {
+            OutlinedButton(onClick = { vm.step(1) }, modifier = Modifier.weight(1f)) { Text("← 上一步", fontSize = 12.sp) }
+            Button(onClick = { vm.step(3) }, enabled = voiced, modifier = Modifier.weight(2f)) {
+                Text(if (voiced) "下一步：选场景" else "先把整篇配上（${ui.segs.count { it.audio.isNotBlank() }}/${ui.segs.size}）", fontSize = 12.sp)
+            }
         }
-        3 -> Button(onClick = { vm.step(4) }, enabled = ui.charId > 0 || ui.sceneId > 0, modifier = primary.then(wide)) { Text("下一步：生成") }
-        4 -> Button(onClick = { vm.submit(projectPath) }, enabled = !ui.srcBusy, modifier = primary.then(wide)) { Text("开始生成（不用守着）") }
+        3 -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = primary.then(wide)) {
+            OutlinedButton(onClick = { vm.step(2) }, modifier = Modifier.weight(1f)) { Text("← 上一步", fontSize = 12.sp) }
+            Button(onClick = { vm.step(4) }, enabled = ui.charId > 0 || ui.sceneId > 0, modifier = Modifier.weight(2f)) { Text("下一步：生成", fontSize = 12.sp) }
+        }
+        4 -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = primary.then(wide)) {
+            OutlinedButton(onClick = { vm.step(3) }, modifier = Modifier.weight(1f)) { Text("← 上一步", fontSize = 12.sp) }
+            Button(onClick = { vm.submit(projectPath) }, enabled = !ui.srcBusy, modifier = Modifier.weight(2f)) { Text("开始生成（不用守着）", fontSize = 12.sp) }
+        }
         5 -> {
             var placed by remember(ui.jobId) { mutableStateOf(false) }
             when {
